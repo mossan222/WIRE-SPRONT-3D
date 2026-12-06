@@ -1,0 +1,12 @@
+# 依存関係・ビルド成果物
+node_modules/
+dist/
+dist-ssr/
+*.local
+
+# エディタ・OS固有ファイル
+.DS_Store
+Thumbs.db
+.vscode/*
+!.vscode/extensions.json
+.idea/
