@@ -19,11 +19,14 @@ export class WireRenderer {
   private readonly sparkMat: THREE.MeshBasicMaterial;
   private readonly sparkRing: THREE.Mesh;
   private readonly sparkRingMat: THREE.MeshBasicMaterial;
+  private readonly impactRing: THREE.Mesh;
+  private readonly impactRingMat: THREE.MeshBasicMaterial;
 
   private readonly dir = new THREE.Vector3();
   private readonly side = new THREE.Vector3();
   private readonly segDir = new THREE.Vector3();
   private readonly mid = new THREE.Vector3();
+  private readonly impactLook = new THREE.Vector3();
   private readonly up = new THREE.Vector3(0, 1, 0);
   private readonly quat = new THREE.Quaternion();
   private readonly dummy = new THREE.Object3D();
@@ -76,23 +79,38 @@ export class WireRenderer {
     this.sparkRing = new THREE.Mesh(sparkRingGeo, this.sparkRingMat);
     this.sparkRing.visible = false;
     scene.add(this.sparkRing);
+
+    // 4. 吸着直後に壁面／アンカーで広がるインパクト衝撃波リング
+    const impactGeo = new THREE.RingGeometry(0.65, 1.15, 24);
+    this.impactRingMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.9,
+      depthWrite: false,
+    });
+    this.impactRing = new THREE.Mesh(impactGeo, this.impactRingMat);
+    this.impactRing.visible = false;
+    scene.add(this.impactRing);
   }
 
   /**
-   * ワイヤー頂点・しなり・太さ・色を更新する
+   * ワイヤー頂点・しなり・太さ・色・吸着インパクトリングを更新する
    */
   public update(
     active: boolean,
     playerPos: THREE.Vector3,
     anchorPos: THREE.Vector3,
     swingTime: number,
-    sweetSpot: SweetSpotTier
+    sweetSpot: SweetSpotTier,
+    anchorNormal?: THREE.Vector3
   ): void {
     if (!active) {
       this.coreInst.visible = false;
       this.glowInst.visible = false;
       this.glowSpark.visible = false;
       this.sparkRing.visible = false;
+      this.impactRing.visible = false;
       return;
     }
 
@@ -104,6 +122,26 @@ export class WireRenderer {
     this.glowSpark.position.copy(anchorPos);
     this.sparkRing.position.copy(anchorPos);
     this.sparkRing.rotation.set(swingTime * 6, swingTime * 4.5, 0);
+
+    // 吸着直後 0.32秒間の衝撃波リング演出
+    if (swingTime < 0.32) {
+      const progress = swingTime / 0.32;
+      this.impactRing.visible = true;
+      if (anchorNormal && anchorNormal.lengthSq() > 0.01) {
+        this.impactRing.position.copy(anchorPos).addScaledVector(anchorNormal, 0.18);
+        this.impactLook.copy(this.impactRing.position).add(anchorNormal);
+        this.impactRing.lookAt(this.impactLook);
+        this.impactRingMat.color.setHex(0xffb703);
+      } else {
+        this.impactRing.position.copy(anchorPos);
+        this.impactRing.lookAt(playerPos);
+        this.impactRingMat.color.setHex(0x38e8ff);
+      }
+      this.impactRing.scale.setScalar(0.8 + progress * 3.8);
+      this.impactRingMat.opacity = (1 - progress) * 0.9;
+    } else {
+      this.impactRing.visible = false;
+    }
 
     // スイートスポット帯に応じてエネルギーワイヤー色を変化
     if (sweetSpot === 'perfect') {

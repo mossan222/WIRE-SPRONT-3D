@@ -1,9 +1,10 @@
 import * as THREE from 'three';
 import { PHYSICS_CONFIG } from '../config/physicsConfig';
 import { SeededPRNG } from '../core/PRNG';
+import { CollisionGrid } from '../physics/CollisionGrid';
 import { CITY_GROUND_Y, CityBuilder } from './CityBuilder';
 import { createBuildingFacadeTexture, createGrassTexture } from './CityTextures';
-import type { AnchorNode, BoostRingData, PlatformBox, WorldData } from './types';
+import type { AnchorNode, BoostRingData, ColliderAABB, PlatformBox, WorldData } from './types';
 
 interface TowerSpec {
   x: number;
@@ -40,6 +41,9 @@ export class WorldBuilder {
   private readonly ringVisuals: RingVisual[] = [];
   private readonly targetHighlight: THREE.Group;
   private readonly targetRingMesh: THREE.Mesh;
+  private readonly targetOuterMat: THREE.MeshBasicMaterial;
+  private readonly targetInnerMat: THREE.MeshBasicMaterial;
+  private readonly targetLookPos = new THREE.Vector3();
   private readonly attachedHighlight: THREE.Group;
   private readonly anchorDummy = new THREE.Object3D();
 
@@ -53,7 +57,7 @@ export class WorldBuilder {
     // ロックオン中のアンカーを明るい青空でもくっきりハイライトする二重リングマーカー
     this.targetHighlight = new THREE.Group();
     const lockOuterGeo = new THREE.RingGeometry(2.8, 3.55, 24);
-    const lockOuterMat = new THREE.MeshBasicMaterial({
+    this.targetOuterMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       side: THREE.DoubleSide,
       transparent: true,
@@ -61,15 +65,15 @@ export class WorldBuilder {
       depthTest: false,
     });
     const lockInnerGeo = new THREE.RingGeometry(2.2, 2.78, 24);
-    const lockInnerMat = new THREE.MeshBasicMaterial({
+    this.targetInnerMat = new THREE.MeshBasicMaterial({
       color: 0x00d4ff,
       side: THREE.DoubleSide,
       transparent: true,
       opacity: 0.98,
       depthTest: false,
     });
-    this.targetRingMesh = new THREE.Mesh(lockOuterGeo, lockOuterMat);
-    const lockInnerMesh = new THREE.Mesh(lockInnerGeo, lockInnerMat);
+    this.targetRingMesh = new THREE.Mesh(lockOuterGeo, this.targetOuterMat);
+    const lockInnerMesh = new THREE.Mesh(lockInnerGeo, this.targetInnerMat);
     this.targetHighlight.add(this.targetRingMesh);
     this.targetHighlight.add(lockInnerMesh);
     this.targetHighlight.visible = false;
@@ -263,8 +267,101 @@ export class WorldBuilder {
     this.buildAnchorsInstanced(anchors);
     this.buildBoostRingsVisual(boostRings);
 
-    // 7. 地上ローポリ街並み（道路・横断歩道・歩道・建物・公園・車・NPC）を構築
-    this.cityBuilder.build(this.rootGroup, seed, towers, arches);
+    // 7. 地上ローポリ街並み（道路・横断歩道・歩道・建物・公園・車・NPC）を構築し全AABBを収集
+    const colliders: ColliderAABB[] = [];
+    let nextColliderId = 1;
+
+    // 7a. 高層タワー群 AABB
+    for (let i = 0; i < towers.length; i += 1) {
+      const t = towers[i];
+      colliders.push({
+        id: nextColliderId,
+        minX: t.x - t.w * 0.5,
+        maxX: t.x + t.w * 0.5,
+        minY: CITY_GROUND_Y,
+        maxY: t.baseY + t.h,
+        minZ: t.z - t.d * 0.5,
+        maxZ: t.z + t.d * 0.5,
+        kind: 'tower',
+        grappleable: true,
+      });
+      nextColliderId += 1;
+    }
+
+    // 7b. スカイハイウェイアーチ柱 AABB（左右2本ずつ）
+    for (let i = 0; i < arches.length; i += 1) {
+      const a = arches[i];
+      const cos = Math.cos(a.yaw);
+      const sin = Math.sin(a.yaw);
+      const halfSpan = a.span * 0.5;
+      const beamY = a.y + a.height;
+      for (const side of [-1, 1]) {
+        const px = a.x + cos * halfSpan * side;
+        const pz = a.z - sin * halfSpan * side;
+        colliders.push({
+          id: nextColliderId,
+          minX: px - 1.45,
+          maxX: px + 1.45,
+          minY: CITY_GROUND_Y,
+          maxY: beamY,
+          minZ: pz - 1.45,
+          maxZ: pz + 1.45,
+          kind: 'pillar',
+          grappleable: true,
+        });
+        nextColliderId += 1;
+      }
+    }
+
+    // 7c. スタートデッキ高架橋脚 AABB（4本）
+    const legTopY = startDeckCenter.y - startDeckHalf.y;
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const lx = startDeckCenter.x + sx * (startDeckHalf.x - 2.2);
+        const lz = startDeckCenter.z + sz * (startDeckHalf.z - 5);
+        colliders.push({
+          id: nextColliderId,
+          minX: lx - 1.3,
+          maxX: lx + 1.3,
+          minY: CITY_GROUND_Y,
+          maxY: legTopY,
+          minZ: lz - 1.3,
+          maxZ: lz + 1.3,
+          kind: 'pillar',
+          grappleable: false,
+        });
+        nextColliderId += 1;
+      }
+    }
+
+    // 7d. スタートデッキ＆浮遊アイランド（カメラめり込み防止用の遮蔽物登録、物理は platforms で処理）
+    for (let i = 0; i < platforms.length; i += 1) {
+      const p = platforms[i];
+      colliders.push({
+        id: nextColliderId,
+        minX: p.center.x - p.halfSize.x,
+        maxX: p.center.x + p.halfSize.x,
+        minY: p.center.y - p.halfSize.y,
+        maxY: p.center.y + p.halfSize.y,
+        minZ: p.center.z - p.halfSize.z,
+        maxZ: p.center.z + p.halfSize.z,
+        kind: 'structure',
+        grappleable: false,
+      });
+      nextColliderId += 1;
+    }
+
+    // 7e. 市街地建物構築＋AABB収集
+    nextColliderId = this.cityBuilder.build(
+      this.rootGroup,
+      seed,
+      towers,
+      arches,
+      colliders,
+      nextColliderId
+    );
+
+    const collisionGrid = new CollisionGrid(colliders, 60);
 
     const spawnPosition = new THREE.Vector3(...PHYSICS_CONFIG.SPAWN_POSITION);
     this.worldData = {
@@ -272,6 +369,8 @@ export class WorldBuilder {
       anchors,
       platforms,
       boostRings,
+      colliders,
+      collisionGrid,
       spawnPosition,
     };
 
@@ -336,11 +435,27 @@ export class WorldBuilder {
 
     if (lockedAnchor) {
       this.targetHighlight.visible = true;
-      this.targetHighlight.position.copy(lockedAnchor.position);
-      this.targetHighlight.quaternion.copy(camera.quaternion);
+      if (lockedAnchor.kind === 'building' && lockedAnchor.normal) {
+        // 建物の壁面・角にピタッと貼り付く照準マーカー
+        this.targetHighlight.position
+          .copy(lockedAnchor.position)
+          .addScaledVector(lockedAnchor.normal, 0.25);
+        this.targetLookPos
+          .copy(this.targetHighlight.position)
+          .add(lockedAnchor.normal);
+        this.targetHighlight.lookAt(this.targetLookPos);
+        this.targetInnerMat.color.setHex(0xff7b29);
+        this.targetOuterMat.color.setHex(0xfff3b0);
+        this.targetHighlight.scale.setScalar(0.86 + Math.sin(elapsedTime * 9) * 0.1);
+      } else {
+        this.targetHighlight.position.copy(lockedAnchor.position);
+        this.targetHighlight.quaternion.copy(camera.quaternion);
+        this.targetInnerMat.color.setHex(0x00d4ff);
+        this.targetOuterMat.color.setHex(0xffffff);
+        const pulse = 1 + Math.sin(elapsedTime * 8) * 0.12;
+        this.targetHighlight.scale.setScalar(pulse);
+      }
       this.targetRingMesh.rotation.z = elapsedTime * 3.2;
-      const pulse = 1 + Math.sin(elapsedTime * 8) * 0.12;
-      this.targetHighlight.scale.setScalar(pulse);
     } else {
       this.targetHighlight.visible = false;
     }

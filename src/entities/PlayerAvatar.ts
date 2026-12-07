@@ -34,6 +34,7 @@ export class PlayerAvatar {
   private readonly flameMat: THREE.MeshBasicMaterial;
   private readonly nozzleLeftAnchor = new THREE.Object3D();
   private readonly nozzleRightAnchor = new THREE.Object3D();
+  private readonly wireHandAnchor = new THREE.Object3D();
 
   // ツインジェットパックからのリボン光トレイル（2本の三角形ストリップメッシュ）
   private readonly trailPointsLeft: THREE.Vector3[] = [];
@@ -166,6 +167,8 @@ export class PlayerAvatar {
     };
     buildArm(this.leftArmPivot, -0.52);
     buildArm(this.rightArmPivot, 0.52);
+    this.wireHandAnchor.position.set(0, -0.68, -0.14);
+    this.rightArmPivot.add(this.wireHandAnchor);
 
     // 4. 左右の脚（股関節ピボット）
     const legGeo = new THREE.BoxGeometry(0.26, 0.66, 0.26);
@@ -313,6 +316,14 @@ export class PlayerAvatar {
     this.shockwaveMesh = new THREE.Mesh(shockGeo, this.shockwaveMat);
     this.shockwaveMesh.visible = false;
     scene.add(this.shockwaveMesh);
+  }
+
+  /**
+   * ワイヤー射出元となるプレイヤー右手付近のワールド座標を out に格納して返す
+   */
+  public getWireOriginWorldPosition(out: THREE.Vector3): THREE.Vector3 {
+    this.group.updateMatrixWorld(true);
+    return this.wireHandAnchor.getWorldPosition(out);
   }
 
   /**

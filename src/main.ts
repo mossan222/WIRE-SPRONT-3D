@@ -38,6 +38,7 @@ class WireSprintApp {
   private readonly pwa: PWAController;
 
   private readonly worldData;
+  private readonly wireStartPos = new THREE.Vector3();
   private gameState: GameState = 'title';
   private sensitivity = 1.0;
   private lockTarget: LockOnTarget | null = null;
@@ -225,13 +226,14 @@ class WireSprintApp {
 
     const camForward = this.chaseCamera.getForward();
 
-    // ロックオンターゲット探索
+    // ロックオンターゲット探索（空中アンカー＋建物壁面/角アンカー）
     this.lockTarget = findBestAnchor(
       this.physics.position,
       camForward,
       this.physics.velocity,
       this.worldData.anchors,
-      this.lockTarget?.anchor.id ?? null
+      this.lockTarget?.anchor.id ?? null,
+      this.worldData.collisionGrid
     );
 
     // ワイヤー射出・解放処理
@@ -271,8 +273,14 @@ class WireSprintApp {
           cameraForward: camForward,
         },
         this.worldData.platforms,
-        this.worldData.boostRings
+        this.worldData.boostRings,
+        this.worldData.collisionGrid
       );
+
+      if (this.physics.wallKickedThisStep) {
+        this.sound.playWireRelease('good');
+        this.hud.showBanner('WALL KICK!', 'good');
+      }
 
       for (const ringEvent of ringEvents) {
         this.sound.playBoostRing();
@@ -296,7 +304,8 @@ class WireSprintApp {
       frameDt,
       this.physics.position,
       this.physics.velocity,
-      this.physics.lateralAccel
+      this.physics.lateralAccel,
+      this.worldData.collisionGrid
     );
 
     this.environment.update(this.totalTime, this.physics.position);
@@ -311,12 +320,14 @@ class WireSprintApp {
       this.physics.lateralAccel
     );
 
+    this.playerAvatar.getWireOriginWorldPosition(this.wireStartPos);
     this.wireRenderer.update(
       this.physics.wire.active,
-      this.physics.position,
+      this.wireStartPos,
       this.physics.wire.anchorPosition,
       this.physics.wire.swingTime,
-      this.physics.wire.sweetSpot
+      this.physics.wire.sweetSpot,
+      this.physics.wire.anchorNormal
     );
 
     this.worldBuilder.updateVisuals(

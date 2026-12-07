@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { PHYSICS_CONFIG } from '../config/physicsConfig';
-import type { AnchorNode, BoostRingData, PlatformBox } from '../world/types';
+import type { AnchorNode, BoostRingData, ColliderAABB, PlatformBox } from '../world/types';
+import type { CollisionGrid } from './CollisionGrid';
 
 /**
  * スイートスポット評価状態
@@ -35,7 +36,9 @@ export interface BoostRingEvent {
 export interface WireState {
   active: boolean;
   anchorId: number | null;
+  anchorKind: AnchorNode['kind'];
   anchorPosition: THREE.Vector3;
+  anchorNormal: THREE.Vector3;
   ropeLength: number;
   swingTime: number;
   sweetSpot: SweetSpotTier;
@@ -60,6 +63,7 @@ const _toPlayer = new THREE.Vector3();
 const _tangent = new THREE.Vector3();
 const _velDir = new THREE.Vector3();
 const _worldUp = new THREE.Vector3(0, 1, 0);
+const _colliderBuf: ColliderAABB[] = [];
 
 /**
  * 「WIRE SPRINT 3D」のカスタム振り子・張力ベクトル物理エンジン
@@ -79,10 +83,17 @@ export class SwingPhysics {
   public maxSpeedKmh = 0;
   public abyssFallen = false;
 
+  // 壁接触・壁蹴りジャンプ用状態
+  public wallContactTimer = 0;
+  public readonly wallNormal = new THREE.Vector3(0, 0, 0);
+  public wallKickedThisStep = false;
+
   public readonly wire: WireState = {
     active: false,
     anchorId: null,
+    anchorKind: 'floating',
     anchorPosition: new THREE.Vector3(),
+    anchorNormal: new THREE.Vector3(),
     ropeLength: 0,
     swingTime: 0,
     sweetSpot: 'none',
@@ -118,6 +129,9 @@ export class SwingPhysics {
     this.boostGauge = 0;
     this.elapsedTime = 0;
     this.abyssFallen = false;
+    this.wallContactTimer = 0;
+    this.wallNormal.set(0, 0, 0);
+    this.wallKickedThisStep = false;
     this.clearWireState();
   }
 
@@ -132,7 +146,13 @@ export class SwingPhysics {
 
     this.wire.active = true;
     this.wire.anchorId = anchor.id;
+    this.wire.anchorKind = anchor.kind;
     this.wire.anchorPosition.copy(anchor.position);
+    if (anchor.normal) {
+      this.wire.anchorNormal.copy(anchor.normal);
+    } else {
+      this.wire.anchorNormal.set(0, 0, 0);
+    }
     this.wire.ropeLength = Math.max(
       PHYSICS_CONFIG.MIN_ROPE_LENGTH,
       dist * PHYSICS_CONFIG.INITIAL_ROPE_SLACK_FACTOR
@@ -226,10 +246,15 @@ export class SwingPhysics {
     dt: number,
     input: PhysicsStepInput,
     platforms: readonly PlatformBox[],
-    boostRings: BoostRingData[] = []
+    boostRings: BoostRingData[] = [],
+    collisionGrid?: CollisionGrid
   ): BoostRingEvent[] {
     this.elapsedTime += dt;
     this.abyssFallen = false;
+    this.wallKickedThisStep = false;
+    if (this.wallContactTimer > 0) {
+      this.wallContactTimer = Math.max(0, this.wallContactTimer - dt);
+    }
 
     // コンボ・ブーストゲージ減衰
     if (this.combo > 0) {
@@ -259,16 +284,25 @@ export class SwingPhysics {
     }
 
     if (this.wire.active) {
-      this.stepSwing(dt, input.moveZ, _wishDir, _camFlatFwd);
+      this.stepSwing(dt, input.moveZ, _wishDir, _camFlatFwd, collisionGrid);
     } else {
       this.stepFreeMotion(dt, input.jumpPressed, _wishDir);
     }
 
-    // 位置更新
-    this.position.addScaledVector(this.velocity, dt);
+    // 高速移動時の壁すり抜け（トンネリング）を防止するサブステップ位置更新＆衝突解決
+    const moveDist = this.velocity.length() * dt;
+    const maxSubDist = PHYSICS_CONFIG.PLAYER_RADIUS * 0.45;
+    const substeps = Math.min(24, Math.max(1, Math.ceil(moveDist / maxSubDist)));
+    const subDt = dt / substeps;
 
-    // プラットフォームとの衝突判定
-    this.resolvePlatforms(platforms);
+    this.grounded = false;
+    for (let s = 0; s < substeps; s += 1) {
+      this.position.addScaledVector(this.velocity, subDt);
+      this.resolvePlatforms(platforms);
+      if (collisionGrid) {
+        this.resolveBuildings(collisionGrid);
+      }
+    }
 
     // 加速リング通過判定
     const ringEvents = this.checkBoostRings(boostRings);
@@ -338,7 +372,15 @@ export class SwingPhysics {
       return;
     }
 
-    // 空中：重力 + エアコントロール + 空気抵抗
+    // 空中：壁蹴りジャンプ or 重力 + エアコントロール + 空気抵抗
+    if (jumpPressed && this.wallContactTimer > 0) {
+      this.velocity.y = Math.max(this.velocity.y, PHYSICS_CONFIG.WALL_JUMP_UP_SPEED);
+      this.velocity.x += this.wallNormal.x * PHYSICS_CONFIG.WALL_JUMP_PUSH_SPEED;
+      this.velocity.z += this.wallNormal.z * PHYSICS_CONFIG.WALL_JUMP_PUSH_SPEED;
+      this.wallContactTimer = 0;
+      this.wallKickedThisStep = true;
+    }
+
     this.velocity.y -= PHYSICS_CONFIG.GRAVITY * dt;
     if (wishDir.lengthSq() > 0) {
       this.velocity.addScaledVector(wishDir, PHYSICS_CONFIG.AIR_CONTROL_ACCEL * dt);
@@ -353,7 +395,8 @@ export class SwingPhysics {
     dt: number,
     moveZ: number,
     wishDir: THREE.Vector3,
-    camFlatFwd: THREE.Vector3
+    camFlatFwd: THREE.Vector3,
+    collisionGrid?: CollisionGrid
   ): void {
     this.wire.swingTime += dt;
     this.grounded = false;
@@ -429,6 +472,48 @@ export class SwingPhysics {
       }
     }
 
+    // 5b. 建物スイング時の接近回避・ソフト反発アシスト（ビルの間を気持ちよく抜けられるようにする）
+    if (collisionGrid) {
+      const repelDist = PHYSICS_CONFIG.BUILDING_SWING_REPEL_DIST;
+      collisionGrid.querySphere(
+        this.position.x,
+        this.position.y,
+        this.position.z,
+        PHYSICS_CONFIG.PLAYER_RADIUS + repelDist,
+        PHYSICS_CONFIG.PLAYER_HALF_HEIGHT,
+        _colliderBuf
+      );
+
+      for (let i = 0; i < _colliderBuf.length; i += 1) {
+        const box = _colliderBuf[i];
+        if (box.kind === 'structure') continue;
+        if (this.position.y < box.minY || this.position.y > box.maxY) continue;
+
+        const cx = THREE.MathUtils.clamp(this.position.x, box.minX, box.maxX);
+        const cz = THREE.MathUtils.clamp(this.position.z, box.minZ, box.maxZ);
+        const dx = this.position.x - cx;
+        const dz = this.position.z - cz;
+        const dist = Math.hypot(dx, dz);
+
+        if (dist > 0.001 && dist < repelDist) {
+          const proximity = 1 - dist / repelDist;
+          const nx = dx / dist;
+          const nz = dz / dist;
+          const push = PHYSICS_CONFIG.BUILDING_SWING_REPEL_ACCEL * proximity * dt;
+          this.velocity.x += nx * push;
+          this.velocity.z += nz * push;
+
+          // 建物際では少しロープを巻き上げて擦り抜けを助ける
+          if (this.wire.ropeLength > PHYSICS_CONFIG.MIN_ROPE_LENGTH) {
+            this.wire.ropeLength = Math.max(
+              PHYSICS_CONFIG.MIN_ROPE_LENGTH,
+              this.wire.ropeLength - 4.5 * proximity * dt
+            );
+          }
+        }
+      }
+    }
+
     // 6. 微弱な空気抵抗（最高速暴走を抑える）
     this.applyAirDrag(dt * 0.65);
 
@@ -459,7 +544,6 @@ export class SwingPhysics {
    * プラットフォームとの着地・押し出し解決
    */
   private resolvePlatforms(platforms: readonly PlatformBox[]): void {
-    this.grounded = false;
     const halfH = PHYSICS_CONFIG.PLAYER_HALF_HEIGHT;
     const radius = PHYSICS_CONFIG.PLAYER_RADIUS;
 
@@ -510,6 +594,122 @@ export class SwingPhysics {
           if (this.velocity.y > 0) this.velocity.y = 0;
         }
       }
+    }
+  }
+
+  /**
+   * 建物・高層ビル・柱AABBとの衝突解決（押し戻し・壁スライド・屋上着地・壁接触記録）
+   */
+  private resolveBuildings(collisionGrid: CollisionGrid): void {
+    const halfH = PHYSICS_CONFIG.PLAYER_HALF_HEIGHT;
+    const radius = PHYSICS_CONFIG.PLAYER_RADIUS;
+
+    collisionGrid.querySphere(
+      this.position.x,
+      this.position.y,
+      this.position.z,
+      radius + 0.5,
+      halfH + 0.5,
+      _colliderBuf
+    );
+
+    for (let i = 0; i < _colliderBuf.length; i += 1) {
+      const box = _colliderBuf[i];
+      if (box.kind === 'structure') continue;
+
+      const feetY = this.position.y - halfH;
+      const headY = this.position.y + halfH;
+      if (headY <= box.minY || feetY > box.maxY + 0.05) continue;
+
+      const closestX = THREE.MathUtils.clamp(this.position.x, box.minX, box.maxX);
+      const closestZ = THREE.MathUtils.clamp(this.position.z, box.minZ, box.maxZ);
+      const dx = this.position.x - closestX;
+      const dz = this.position.z - closestZ;
+      const distSq = dx * dx + dz * dz;
+      const insideRect =
+        this.position.x > box.minX &&
+        this.position.x < box.maxX &&
+        this.position.z > box.minZ &&
+        this.position.z < box.maxZ;
+
+      if (!insideRect && distSq >= radius * radius) continue;
+
+      const feetPenTop = box.maxY - feetY;
+      const horizPen = insideRect
+        ? Math.min(
+            this.position.x - box.minX,
+            box.maxX - this.position.x,
+            this.position.z - box.minZ,
+            box.maxZ - this.position.z
+          ) + radius
+        : radius - Math.sqrt(distSq);
+
+      // 1. 屋上（maxY）への着地判定
+      if (
+        feetY <= box.maxY + 0.05 &&
+        feetY >= box.maxY - 2.2 &&
+        this.velocity.y <= 4.5 &&
+        (insideRect || feetPenTop <= horizPen + 0.35)
+      ) {
+        this.position.y = box.maxY + halfH;
+        if (this.velocity.y < 0) this.velocity.y = 0;
+        this.grounded = true;
+        continue;
+      }
+
+      // 2. 建物下面への接触
+      const headPenBottom = headY - box.minY;
+      if (feetY < box.minY && headPenBottom < horizPen) {
+        this.position.y = box.minY - halfH;
+        if (this.velocity.y > 0) this.velocity.y = 0;
+        continue;
+      }
+
+      // 3. 建物壁面・角エッジの押し出し＆壁スライド
+      let nx = 0;
+      let nz = 0;
+      if (insideRect) {
+        const dMinX = this.position.x - box.minX;
+        const dMaxX = box.maxX - this.position.x;
+        const dMinZ = this.position.z - box.minZ;
+        const dMaxZ = box.maxZ - this.position.z;
+        const minSide = Math.min(dMinX, dMaxX, dMinZ, dMaxZ);
+        if (minSide === dMinX) {
+          this.position.x = box.minX - radius;
+          nx = -1;
+        } else if (minSide === dMaxX) {
+          this.position.x = box.maxX + radius;
+          nx = 1;
+        } else if (minSide === dMinZ) {
+          this.position.z = box.minZ - radius;
+          nz = -1;
+        } else {
+          this.position.z = box.maxZ + radius;
+          nz = 1;
+        }
+      } else {
+        const dist = Math.sqrt(distSq);
+        if (dist > 1e-6) {
+          nx = dx / dist;
+          nz = dz / dist;
+          const pen = radius - dist;
+          this.position.x += nx * pen;
+          this.position.z += nz * pen;
+        } else {
+          this.position.x += radius;
+          nx = 1;
+        }
+      }
+
+      // 壁の法線方向の速度成分のみ除去し、壁に沿って滑らかにスライドさせる
+      const vn = this.velocity.x * nx + this.velocity.z * nz;
+      if (vn < 0) {
+        this.velocity.x -= vn * nx;
+        this.velocity.z -= vn * nz;
+      }
+
+      this.wallContactTimer = PHYSICS_CONFIG.WALL_CONTACT_COYOTE;
+      this.wallNormal.set(nx, 0, nz);
     }
   }
 
@@ -617,6 +817,8 @@ export class SwingPhysics {
   private clearWireState(): void {
     this.wire.active = false;
     this.wire.anchorId = null;
+    this.wire.anchorKind = 'floating';
+    this.wire.anchorNormal.set(0, 0, 0);
     this.wire.ropeLength = 0;
     this.wire.swingTime = 0;
     this.wire.sweetSpot = 'none';

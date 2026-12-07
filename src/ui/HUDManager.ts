@@ -16,6 +16,7 @@ export class HUDManager {
   private readonly comboEl: HTMLElement;
   private readonly boostFillEl: HTMLElement;
   private readonly reticleEl: HTMLElement;
+  private readonly reticleLabelEl: HTMLElement;
   private readonly reticleDistEl: HTMLElement;
   private readonly sweetArcEl: HTMLElement;
   private readonly sweetNeedleEl: HTMLElement;
@@ -56,7 +57,7 @@ export class HUDManager {
       <div class="hud-crosshair"></div>
 
       <div class="lockon-reticle hidden" id="lockon-reticle">
-        <div class="reticle-lock-label">LOCK ON!</div>
+        <div class="reticle-lock-label" id="reticle-lock-label">LOCK ON!</div>
         <div class="reticle-ring"></div>
         <div class="reticle-corner tl"></div>
         <div class="reticle-corner tr"></div>
@@ -107,6 +108,7 @@ export class HUDManager {
     this.comboEl = this.root.querySelector('#hud-combo')!;
     this.boostFillEl = this.root.querySelector('#hud-boost-fill')!;
     this.reticleEl = this.root.querySelector('#lockon-reticle')!;
+    this.reticleLabelEl = this.root.querySelector('#reticle-lock-label')!;
     this.reticleDistEl = this.root.querySelector('#reticle-dist')!;
     this.sweetArcEl = this.root.querySelector('#sweet-arc')!;
     this.sweetNeedleEl = this.root.querySelector('#sweet-needle')!;
@@ -256,6 +258,9 @@ export class HUDManager {
         this.reticleEl.classList.remove('hidden');
         this.reticleEl.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -50%)`;
         this.reticleDistEl.textContent = `${Math.round(lockTarget.distance)}m`;
+        const isBuilding = lockTarget.anchor.kind === 'building';
+        this.reticleEl.classList.toggle('building', isBuilding);
+        this.reticleLabelEl.textContent = isBuilding ? 'WALL LOCK!' : 'LOCK ON!';
         const isIdeal =
           lockTarget.distance <= PHYSICS_CONFIG.LOCKON_MAX_DIST * 0.78;
         this.reticleEl.classList.toggle('ideal', isIdeal);

@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { PHYSICS_CONFIG } from '../config/physicsConfig';
+import type { CollisionGrid } from '../physics/CollisionGrid';
 
 /**
  * 速度連動FOV・ロール・キック演出を備えたTPSビハインドカメラ
@@ -18,6 +19,8 @@ export class ChaseCamera {
   private readonly right = new THREE.Vector3(1, 0, 0);
   private readonly targetPos = new THREE.Vector3();
   private readonly lookTarget = new THREE.Vector3();
+  private readonly rayPivot = new THREE.Vector3();
+  private readonly rayDir = new THREE.Vector3();
   private readonly currentCamPos = new THREE.Vector3(...PHYSICS_CONFIG.SPAWN_POSITION);
 
   constructor(aspect: number) {
@@ -97,13 +100,14 @@ export class ChaseCamera {
   }
 
   /**
-   * プレイ中のTPSビハインド追従カメラを更新する
+   * プレイ中のTPSビハインド追従カメラを更新する（建物の裏へのめり込み防止付き）
    */
   public updatePlay(
     dt: number,
     playerPos: THREE.Vector3,
     velocity: THREE.Vector3,
-    lateralAccel: THREE.Vector3
+    lateralAccel: THREE.Vector3,
+    collisionGrid?: CollisionGrid
   ): void {
     this.updateForwardVector();
 
@@ -122,8 +126,28 @@ export class ChaseCamera {
       .addScaledVector(this.forward, -camDist)
       .add(new THREE.Vector3(0, PHYSICS_CONFIG.CAMERA_HEIGHT, 0));
 
-    // スムーズ追従（高速時ほど遅延を抑えて操作感を損なわない）
-    const followAlpha = 1 - Math.exp(-dt * (20 + speedRatio * 10));
+    // 建物へのカメラめり込み防止（プレイヤー頭部〜カメラ位置間のレイキャスト）
+    let blockedByWall = false;
+    if (collisionGrid) {
+      this.rayPivot.set(playerPos.x, playerPos.y + 1.4, playerPos.z);
+      this.rayDir.subVectors(this.targetPos, this.rayPivot);
+      const desiredRayDist = this.rayDir.length();
+      if (desiredRayDist > 0.5) {
+        this.rayDir.divideScalar(desiredRayDist);
+        const hit = collisionGrid.raycastAABB(this.rayPivot, this.rayDir, desiredRayDist, {
+          minDist: 0.1,
+        });
+        if (hit) {
+          const safeDist = Math.max(1.8, hit.distance - 0.65);
+          this.targetPos.copy(this.rayPivot).addScaledVector(this.rayDir, safeDist);
+          blockedByWall = true;
+        }
+      }
+    }
+
+    // スムーズ追従（遮蔽時は壁裏へ潜り込まないよう即座に引き寄せる）
+    const followRate = blockedByWall ? 42 : 20 + speedRatio * 10;
+    const followAlpha = 1 - Math.exp(-dt * followRate);
     this.currentCamPos.lerp(this.targetPos, followAlpha);
     this.camera.position.copy(this.currentCamPos);
 

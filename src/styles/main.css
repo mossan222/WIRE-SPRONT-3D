@@ -296,6 +296,21 @@ body,
   color: #ffd43b;
 }
 
+.lockon-reticle.building .reticle-lock-label {
+  color: #ff8a3d;
+}
+
+.lockon-reticle.building .reticle-corner {
+  border-color: #ff8a3d;
+}
+
+.lockon-reticle.building .reticle-ring {
+  border-color: #fff3b0;
+  box-shadow:
+    0 0 0 2px #0b1324,
+    0 0 18px rgba(255, 138, 61, 0.9);
+}
+
 .reticle-ring {
   position: absolute;
   inset: 7px;

@@ -8,6 +8,7 @@ import {
   createRoadTexture,
   createSidewalkTexture,
 } from './CityTextures';
+import type { ColliderAABB } from './types';
 
 export const CITY_GROUND_Y = -46;
 
@@ -99,14 +100,16 @@ export class CityBuilder {
   private readonly dummy = new THREE.Object3D();
 
   /**
-   * 街並みを構築して rootGroup に追加する
+   * 街並みを構築して rootGroup に追加し、建物AABBコリジョンリストを収集する
    */
   public build(
     rootGroup: THREE.Group,
     seed: string,
     towers: readonly OccupiedBox[],
-    arches: readonly OccupiedArch[]
-  ): void {
+    arches: readonly OccupiedArch[],
+    outColliders?: ColliderAABB[],
+    nextColliderId = 1
+  ): number {
     this.vehicles.length = 0;
     this.npcs.length = 0;
     this.carBodyInst = null;
@@ -365,8 +368,35 @@ export class CityBuilder {
     this.buildVehiclesInstanced(rootGroup, xCols, zRows, prng);
     this.buildNPCsInstanced(rootGroup, prng);
 
+    // 4. 全建物の正確なAABBを物理コリジョン用に追加
+    let colliderId = nextColliderId;
+    if (outColliders) {
+      const buildingBaseY = CITY_GROUND_Y + SIDEWALK_HEIGHT;
+      for (let i = 0; i < buildings.length; i += 1) {
+        const b = buildings[i];
+        const isRotated90 = Math.abs(Math.sin(b.yaw)) > 0.5;
+        const halfW = (isRotated90 ? b.d : b.w) * 0.5;
+        const halfD = (isRotated90 ? b.w : b.d) * 0.5;
+        const roofExtra = b.hasGableRoof ? Math.min(b.w, b.d) * 0.16 : 1.0;
+
+        outColliders.push({
+          id: colliderId,
+          minX: b.x - halfW,
+          maxX: b.x + halfW,
+          minY: buildingBaseY,
+          maxY: buildingBaseY + b.h + roofExtra,
+          minZ: b.z - halfD,
+          maxZ: b.z + halfD,
+          kind: 'building',
+          grappleable: true,
+        });
+        colliderId += 1;
+      }
+    }
+
     // 初期フレームの動的要素行列を確定
     this.update(0, 0);
+    return colliderId;
   }
 
   /**
