@@ -2,6 +2,22 @@
 
 すべての重要な変更はこのファイルにセマンティックバージョニング形式で記録されます。
 
+## [v0.4.1] - 2026-12-07
+
+### 改善・アセット統合：`public/models/city_assets.glb` 3D都市モデル差し替え＆当たり判定自動連動
+- **GLTF 3Dアセットローダー (`CityAssetLibrary`)**:
+  - `GLTFLoader` を用いて `public/models/city_assets.glb` を非同期ロードし、`Building_Tower`, `Building_Tall`, `Building_Mid`, `Building_Shop`, `Prop_Tree`, `Prop_Lamp` をオブジェクト名単位で抽出。
+  - GLB 内の横並びオフセットを除去して「底面 y=0・水平中心 (0, 0)」に正規化し、複数マテリアル対応の `InstancedMesh` バッチおよびクローン配置を実現（ロード失敗時は従来のプロシージャル描画へ安全フォールバック）。
+- **ビル・木・街灯の3Dモデル差し替え (`CityBuilder` / `WorldBuilder`)**:
+  - 市街地の箱型ビルを高さに応じて 4 種類の GLB ビルモデルへ差し替え。
+  - 高層ランドマークタワー群を `Building_Tower` / `Building_Tall` へ差し替え。
+  - 公園の木・街路樹・浮遊アイランドのアクセント木を `Prop_Tree` へ、街灯を `Prop_Lamp` へ差し替え。
+- **バウンディングボックス連動の当たり判定＆アンカー自動調整**:
+  - `computeWorldAABBFromBox` により、回転・スケール適用後の実モデルワールドバウンディングボックスから建物・タワー・木の `ColliderAABB`（衝突判定・ワイヤー壁面吸着判定）を自動算出するよう統一。
+  - 高層タワー上空・側面アンカー位置も実バウンディングボックスに合わせて自動調整し、モデルへの埋まりやズレを解消。
+- **自動テスト拡充**: [cityAssetLibrary.test.ts](file:///c:/Users/qyou9/projects/WIRE-SPRONT-3D/tests/cityAssetLibrary.test.ts) に GLB 構造検証・パーツ抽出正規化・回転スケールAABB計算・`WorldBuilder` 連動テストを追加。
+- **バージョン管理**: `APP_VERSION`、`package.json`、`public/sw.js` を `v0.4.1` に更新。
+
 ## [v0.4.0] - 2026-12-07
 
 ### 新機能：空飛ぶ敵＆「右クリック照準・左クリック攻撃」空中バトルシステム

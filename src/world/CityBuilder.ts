@@ -1,6 +1,12 @@
 import * as THREE from 'three';
 import { SeededPRNG } from '../core/PRNG';
 import {
+  type AssetInstanceTransform,
+  type CityAssetLibrary,
+  type CityAssetName,
+  computeWorldAABBFromBox,
+} from './CityAssetLibrary';
+import {
   createAwningTexture,
   createBuildingFacadeTexture,
   createGrassTexture,
@@ -100,7 +106,7 @@ export class CityBuilder {
   private readonly dummy = new THREE.Object3D();
 
   /**
-   * 街並みを構築して rootGroup に追加し、建物AABBコリジョンリストを収集する
+   * 街並みを構築して rootGroup に追加し、建物・木のAABBコリジョンリストを収集する
    */
   public build(
     rootGroup: THREE.Group,
@@ -108,7 +114,8 @@ export class CityBuilder {
     towers: readonly OccupiedBox[],
     arches: readonly OccupiedArch[],
     outColliders?: ColliderAABB[],
-    nextColliderId = 1
+    nextColliderId = 1,
+    assets?: CityAssetLibrary | null
   ): number {
     this.vehicles.length = 0;
     this.npcs.length = 0;
@@ -361,38 +368,57 @@ export class CityBuilder {
       }
     }
 
-    // 3. 各カテゴリを InstancedMesh で構築
-    this.buildBuildingsInstanced(rootGroup, buildings);
-    this.buildParksInstanced(rootGroup, parkCenters, broadTrees, pineTrees, grassBlades, benches);
-    this.buildStreetLightsInstanced(rootGroup, streetLights);
-    this.buildVehiclesInstanced(rootGroup, xCols, zRows, prng);
-    this.buildNPCsInstanced(rootGroup, prng);
-
-    // 4. 全建物の正確なAABBを物理コリジョン用に追加
+    // 3. 各カテゴリを InstancedMesh で構築（GLB アセット利用可能時は 3D モデルへ差し替え＆実バウンディングボックス連動）
     let colliderId = nextColliderId;
-    if (outColliders) {
-      const buildingBaseY = CITY_GROUND_Y + SIDEWALK_HEIGHT;
-      for (let i = 0; i < buildings.length; i += 1) {
-        const b = buildings[i];
-        const isRotated90 = Math.abs(Math.sin(b.yaw)) > 0.5;
-        const halfW = (isRotated90 ? b.d : b.w) * 0.5;
-        const halfD = (isRotated90 ? b.w : b.d) * 0.5;
-        const roofExtra = b.hasGableRoof ? Math.min(b.w, b.d) * 0.16 : 1.0;
+    if (assets?.hasAllBuildings()) {
+      colliderId = this.buildBuildingsFromAssets(rootGroup, buildings, assets, outColliders, colliderId);
+    } else {
+      this.buildBuildingsInstanced(rootGroup, buildings);
+      if (outColliders) {
+        const buildingBaseY = CITY_GROUND_Y + SIDEWALK_HEIGHT;
+        for (let i = 0; i < buildings.length; i += 1) {
+          const b = buildings[i];
+          const isRotated90 = Math.abs(Math.sin(b.yaw)) > 0.5;
+          const halfW = (isRotated90 ? b.d : b.w) * 0.5;
+          const halfD = (isRotated90 ? b.w : b.d) * 0.5;
+          const roofExtra = b.hasGableRoof ? Math.min(b.w, b.d) * 0.16 : 1.0;
 
-        outColliders.push({
-          id: colliderId,
-          minX: b.x - halfW,
-          maxX: b.x + halfW,
-          minY: buildingBaseY,
-          maxY: buildingBaseY + b.h + roofExtra,
-          minZ: b.z - halfD,
-          maxZ: b.z + halfD,
-          kind: 'building',
-          grappleable: true,
-        });
-        colliderId += 1;
+          outColliders.push({
+            id: colliderId,
+            minX: b.x - halfW,
+            maxX: b.x + halfW,
+            minY: buildingBaseY,
+            maxY: buildingBaseY + b.h + roofExtra,
+            minZ: b.z - halfD,
+            maxZ: b.z + halfD,
+            kind: 'building',
+            grappleable: true,
+          });
+          colliderId += 1;
+        }
       }
     }
+
+    colliderId = this.buildParksInstanced(
+      rootGroup,
+      parkCenters,
+      broadTrees,
+      pineTrees,
+      grassBlades,
+      benches,
+      assets,
+      outColliders,
+      colliderId
+    );
+
+    if (assets?.hasAsset('Prop_Lamp')) {
+      this.buildStreetLightsFromAssets(rootGroup, streetLights, assets);
+    } else {
+      this.buildStreetLightsInstanced(rootGroup, streetLights);
+    }
+
+    this.buildVehiclesInstanced(rootGroup, xCols, zRows, prng);
+    this.buildNPCsInstanced(rootGroup, prng);
 
     // 初期フレームの動的要素行列を確定
     this.update(0, 0);
@@ -638,6 +664,92 @@ export class CityBuilder {
     rootGroup.add(blockInst);
   }
 
+  /**
+   * GLB アセットのビル群（Building_Shop / Building_Mid / Building_Tall / Building_Tower）を
+   * InstancedMesh で配置し、配置後の実バウンディングボックスから当たり判定を自動生成する
+   */
+  private buildBuildingsFromAssets(
+    rootGroup: THREE.Group,
+    buildings: readonly BuildingSpec[],
+    assets: CityAssetLibrary,
+    outColliders: ColliderAABB[] | undefined,
+    startColliderId: number
+  ): number {
+    let colliderId = startColliderId;
+    if (buildings.length === 0) return colliderId;
+
+    const buckets: Record<'Building_Shop' | 'Building_Mid' | 'Building_Tall' | 'Building_Tower', AssetInstanceTransform[]> = {
+      Building_Shop: [],
+      Building_Mid: [],
+      Building_Tall: [],
+      Building_Tower: [],
+    };
+
+    const baseY = CITY_GROUND_Y + SIDEWALK_HEIGHT;
+    const worldBox = new THREE.Box3();
+
+    for (const b of buildings) {
+      let assetName: CityAssetName = 'Building_Mid';
+      if (b.h < 25) {
+        assetName = 'Building_Shop';
+      } else if (b.h < 42) {
+        assetName = 'Building_Mid';
+      } else if (b.h < 56) {
+        assetName = 'Building_Tall';
+      } else {
+        assetName = 'Building_Tower';
+      }
+
+      const tpl = assets.getTemplate(assetName);
+      if (!tpl) continue;
+
+      const sx = b.w / Math.max(tpl.baseSize.x, 0.01);
+      const sz = b.d / Math.max(tpl.baseSize.z, 0.01);
+      const rawSy = b.h / Math.max(tpl.baseSize.y, 0.01);
+      // 極端な縦横比の歪みを抑えて GLB モデルの建築プロポーションを保つ
+      const sy = THREE.MathUtils.clamp(rawSy, Math.min(sx, sz) * 0.65, Math.max(sx, sz) * 1.65);
+
+      const position = new THREE.Vector3(b.x, baseY, b.z);
+      const scale = new THREE.Vector3(sx, sy, sz);
+
+      buckets[assetName].push({
+        position,
+        rotationY: b.yaw,
+        scale,
+      });
+
+      if (outColliders) {
+        computeWorldAABBFromBox(tpl.baseBox, position, b.yaw, scale, worldBox);
+        outColliders.push({
+          id: colliderId,
+          minX: worldBox.min.x,
+          maxX: worldBox.max.x,
+          minY: worldBox.min.y,
+          maxY: worldBox.max.y,
+          minZ: worldBox.min.z,
+          maxZ: worldBox.max.z,
+          kind: 'building',
+          grappleable: true,
+        });
+        colliderId += 1;
+      }
+    }
+
+    (Object.keys(buckets) as Array<keyof typeof buckets>).forEach((name) => {
+      const list = buckets[name];
+      if (list.length === 0) return;
+      const group = assets.buildInstancedGroup(name, list, {
+        castShadow: true,
+        receiveShadow: true,
+      });
+      if (group) {
+        rootGroup.add(group);
+      }
+    });
+
+    return colliderId;
+  }
+
   private buildBuildingsInstanced(
     rootGroup: THREE.Group,
     buildings: readonly BuildingSpec[]
@@ -807,8 +919,12 @@ export class CityBuilder {
     broadTrees: readonly TreeSpec[],
     pineTrees: readonly TreeSpec[],
     grassBlades: readonly { x: number; z: number; scale: number; rotY: number; colorIdx: number }[],
-    benches: readonly { x: number; z: number; rotY: number }[]
-  ): void {
+    benches: readonly { x: number; z: number; rotY: number }[],
+    assets?: CityAssetLibrary | null,
+    outColliders?: ColliderAABB[],
+    startColliderId = 1
+  ): number {
+    let colliderId = startColliderId;
     const surfaceY = CITY_GROUND_Y + SIDEWALK_HEIGHT;
 
     // 芝生エリアプレート
@@ -834,101 +950,151 @@ export class CityBuilder {
       rootGroup.add(lawnInst);
     }
 
-    // 広葉樹（幹＋丸い多面体樹冠）
-    const totalTrees = broadTrees.length + pineTrees.length;
-    if (totalTrees > 0) {
-      const trunkGeo = new THREE.CylinderGeometry(0.42, 0.62, 3.6, 6);
-      const trunkMat = new THREE.MeshStandardMaterial({
-        color: 0x8c5e3c,
-        roughness: 0.9,
-        flatShading: true,
-      });
-      const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, totalTrees);
-      trunkInst.castShadow = true;
+    // 公園の木・街路樹（GLB の Prop_Tree へ差し替え＆実バウンディングボックスからコリジョン生成）
+    const treeTpl = assets?.getTemplate('Prop_Tree');
+    if (treeTpl && assets) {
+      const allTrees = [...broadTrees, ...pineTrees];
+      if (allTrees.length > 0) {
+        const transforms: AssetInstanceTransform[] = [];
+        const worldBox = new THREE.Box3();
+        const center = new THREE.Vector3();
 
-      let tIdx = 0;
-      for (const tree of broadTrees) {
-        this.dummy.position.set(tree.x, surfaceY + 1.8 * tree.scale, tree.z);
-        this.dummy.rotation.set(0, tree.rotY, 0);
-        this.dummy.scale.setScalar(tree.scale);
-        this.dummy.updateMatrix();
-        trunkInst.setMatrixAt(tIdx, this.dummy.matrix);
-        tIdx += 1;
+        for (const tree of allTrees) {
+          const modelScale = tree.scale * 1.45;
+          const pos = new THREE.Vector3(tree.x, surfaceY, tree.z);
+          const scale = new THREE.Vector3(modelScale, modelScale, modelScale);
+          transforms.push({
+            position: pos,
+            rotationY: tree.rotY,
+            scale,
+          });
+
+          if (outColliders) {
+            computeWorldAABBFromBox(treeTpl.baseBox, pos, tree.rotY, scale, worldBox);
+            worldBox.getCenter(center);
+            // 樹冠先端ではなく幹＋主枝の実体範囲をバウンディングボックス比率から算出
+            const halfX = Math.max(0.55, (worldBox.max.x - worldBox.min.x) * 0.24);
+            const halfZ = Math.max(0.55, (worldBox.max.z - worldBox.min.z) * 0.24);
+            outColliders.push({
+              id: colliderId,
+              minX: center.x - halfX,
+              maxX: center.x + halfX,
+              minY: worldBox.min.y,
+              maxY: worldBox.max.y,
+              minZ: center.z - halfZ,
+              maxZ: center.z + halfZ,
+              kind: 'structure',
+              grappleable: false,
+            });
+            colliderId += 1;
+          }
+        }
+
+        const treeGroup = assets.buildInstancedGroup('Prop_Tree', transforms, {
+          castShadow: true,
+          receiveShadow: true,
+        });
+        if (treeGroup) {
+          rootGroup.add(treeGroup);
+        }
       }
-      for (const tree of pineTrees) {
-        this.dummy.position.set(tree.x, surfaceY + 1.6 * tree.scale, tree.z);
-        this.dummy.rotation.set(0, tree.rotY, 0);
-        this.dummy.scale.setScalar(tree.scale);
-        this.dummy.updateMatrix();
-        trunkInst.setMatrixAt(tIdx, this.dummy.matrix);
-        tIdx += 1;
+    } else {
+      // フォールバック：従来のプロシージャル広葉樹・針葉樹
+      const totalTrees = broadTrees.length + pineTrees.length;
+      if (totalTrees > 0) {
+        const trunkGeo = new THREE.CylinderGeometry(0.42, 0.62, 3.6, 6);
+        const trunkMat = new THREE.MeshStandardMaterial({
+          color: 0x8c5e3c,
+          roughness: 0.9,
+          flatShading: true,
+        });
+        const trunkInst = new THREE.InstancedMesh(trunkGeo, trunkMat, totalTrees);
+        trunkInst.castShadow = true;
+
+        let tIdx = 0;
+        for (const tree of broadTrees) {
+          this.dummy.position.set(tree.x, surfaceY + 1.8 * tree.scale, tree.z);
+          this.dummy.rotation.set(0, tree.rotY, 0);
+          this.dummy.scale.setScalar(tree.scale);
+          this.dummy.updateMatrix();
+          trunkInst.setMatrixAt(tIdx, this.dummy.matrix);
+          tIdx += 1;
+        }
+        for (const tree of pineTrees) {
+          this.dummy.position.set(tree.x, surfaceY + 1.6 * tree.scale, tree.z);
+          this.dummy.rotation.set(0, tree.rotY, 0);
+          this.dummy.scale.setScalar(tree.scale);
+          this.dummy.updateMatrix();
+          trunkInst.setMatrixAt(tIdx, this.dummy.matrix);
+          tIdx += 1;
+        }
+        trunkInst.instanceMatrix.needsUpdate = true;
+        rootGroup.add(trunkInst);
       }
-      trunkInst.instanceMatrix.needsUpdate = true;
-      rootGroup.add(trunkInst);
-    }
 
-    if (broadTrees.length > 0) {
-      const crownGeo = new THREE.IcosahedronGeometry(2.6, 1);
-      const crownMat = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        roughness: 0.88,
-        flatShading: true,
-      });
-      const crownInst = new THREE.InstancedMesh(crownGeo, crownMat, broadTrees.length);
-      crownInst.castShadow = true;
-      crownInst.receiveShadow = true;
+      if (broadTrees.length > 0) {
+        const crownGeo = new THREE.IcosahedronGeometry(2.6, 1);
+        const crownMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          roughness: 0.88,
+          flatShading: true,
+        });
+        const crownInst = new THREE.InstancedMesh(crownGeo, crownMat, broadTrees.length);
+        crownInst.castShadow = true;
+        crownInst.receiveShadow = true;
 
-      const leafPalette = [
-        new THREE.Color(0x63c94d),
-        new THREE.Color(0x7dd856),
-        new THREE.Color(0x4eb345),
-        new THREE.Color(0x95de5b),
-      ];
+        const leafPalette = [
+          new THREE.Color(0x63c94d),
+          new THREE.Color(0x7dd856),
+          new THREE.Color(0x4eb345),
+          new THREE.Color(0x95de5b),
+        ];
 
-      for (let i = 0; i < broadTrees.length; i += 1) {
-        const tree = broadTrees[i];
-        this.dummy.position.set(tree.x, surfaceY + 4.8 * tree.scale, tree.z);
-        this.dummy.rotation.set(0, tree.rotY, 0);
-        this.dummy.scale.set(tree.scale * 1.08, tree.scale * 0.95, tree.scale * 1.08);
-        this.dummy.updateMatrix();
-        crownInst.setMatrixAt(i, this.dummy.matrix);
-        crownInst.setColorAt(i, leafPalette[tree.colorIndex % leafPalette.length]);
+        for (let i = 0; i < broadTrees.length; i += 1) {
+          const tree = broadTrees[i];
+          this.dummy.position.set(tree.x, surfaceY + 4.8 * tree.scale, tree.z);
+          this.dummy.rotation.set(0, tree.rotY, 0);
+          this.dummy.scale.set(tree.scale * 1.08, tree.scale * 0.95, tree.scale * 1.08);
+          this.dummy.updateMatrix();
+          crownInst.setMatrixAt(i, this.dummy.matrix);
+          crownInst.setColorAt(i, leafPalette[tree.colorIndex % leafPalette.length]);
+        }
+        crownInst.instanceMatrix.needsUpdate = true;
+        if (crownInst.instanceColor) crownInst.instanceColor.needsUpdate = true;
+        rootGroup.add(crownInst);
       }
-      crownInst.instanceMatrix.needsUpdate = true;
-      if (crownInst.instanceColor) crownInst.instanceColor.needsUpdate = true;
-      rootGroup.add(crownInst);
-    }
 
-    if (pineTrees.length > 0) {
-      const pineGeo = createPineCrownGeometry();
-      const pineMat = new THREE.MeshStandardMaterial({
-        color: 0xffffff,
-        roughness: 0.88,
-        flatShading: true,
-      });
-      const pineInst = new THREE.InstancedMesh(pineGeo, pineMat, pineTrees.length);
-      pineInst.castShadow = true;
-      pineInst.receiveShadow = true;
+      if (pineTrees.length > 0) {
+        const pineGeo = createPineCrownGeometry();
+        const pineMat = new THREE.MeshStandardMaterial({
+          color: 0xffffff,
+          roughness: 0.88,
+          flatShading: true,
+        });
+        const pineInst = new THREE.InstancedMesh(pineGeo, pineMat, pineTrees.length);
+        pineInst.castShadow = true;
+        pineInst.receiveShadow = true;
 
-      const pinePalette = [
-        new THREE.Color(0x2f9e5b),
-        new THREE.Color(0x3ab069),
-        new THREE.Color(0x26824b),
-        new THREE.Color(0x46b873),
-      ];
+        const pinePalette = [
+          new THREE.Color(0x2f9e5b),
+          new THREE.Color(0x3ab069),
+          new THREE.Color(0x26824b),
+          new THREE.Color(0x46b873),
+        ];
 
-      for (let i = 0; i < pineTrees.length; i += 1) {
-        const tree = pineTrees[i];
-        this.dummy.position.set(tree.x, surfaceY + 2.4 * tree.scale, tree.z);
-        this.dummy.rotation.set(0, tree.rotY, 0);
-        this.dummy.scale.setScalar(tree.scale);
-        this.dummy.updateMatrix();
-        pineInst.setMatrixAt(i, this.dummy.matrix);
-        pineInst.setColorAt(i, pinePalette[tree.colorIndex % pinePalette.length]);
+        for (let i = 0; i < pineTrees.length; i += 1) {
+          const tree = pineTrees[i];
+          this.dummy.position.set(tree.x, surfaceY + 2.4 * tree.scale, tree.z);
+          this.dummy.rotation.set(0, tree.rotY, 0);
+          this.dummy.scale.setScalar(tree.scale);
+          this.dummy.updateMatrix();
+          pineInst.setMatrixAt(i, this.dummy.matrix);
+          pineInst.setColorAt(i, pinePalette[tree.colorIndex % pinePalette.length]);
+        }
+        pineInst.instanceMatrix.needsUpdate = true;
+        if (pineInst.instanceColor) pineInst.instanceColor.needsUpdate = true;
+        rootGroup.add(pineInst);
       }
-      pineInst.instanceMatrix.needsUpdate = true;
-      if (pineInst.instanceColor) pineInst.instanceColor.needsUpdate = true;
-      rootGroup.add(pineInst);
     }
 
     // 草ポリゴン
@@ -978,6 +1144,32 @@ export class CityBuilder {
       }
       benchInst.instanceMatrix.needsUpdate = true;
       rootGroup.add(benchInst);
+    }
+    return colliderId;
+  }
+
+  private buildStreetLightsFromAssets(
+    rootGroup: THREE.Group,
+    lights: readonly { x: number; z: number; rotY: number }[],
+    assets: CityAssetLibrary
+  ): void {
+    if (lights.length === 0) return;
+    const baseTop = CITY_GROUND_Y + SIDEWALK_HEIGHT;
+    const scale = new THREE.Vector3(1.35, 1.35, 1.35);
+
+    // Prop_Lamp は +Z 方向へアームが伸びているため Math.PI 加算して車道側へ向ける
+    const transforms: AssetInstanceTransform[] = lights.map((l) => ({
+      position: new THREE.Vector3(l.x, baseTop, l.z),
+      rotationY: l.rotY + Math.PI,
+      scale,
+    }));
+
+    const lampGroup = assets.buildInstancedGroup('Prop_Lamp', transforms, {
+      castShadow: true,
+      receiveShadow: false,
+    });
+    if (lampGroup) {
+      rootGroup.add(lampGroup);
     }
   }
 

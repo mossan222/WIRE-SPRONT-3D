@@ -14,6 +14,7 @@ import './styles/main.css';
 import { HUDManager } from './ui/HUDManager';
 import { SpeedLinesOverlay } from './ui/SpeedLinesOverlay';
 import { TitleOverlay } from './ui/TitleOverlay';
+import { CityAssetLibrary } from './world/CityAssetLibrary';
 import { WorldEnvironment } from './world/Environment';
 import { WorldBuilder } from './world/WorldBuilder';
 
@@ -52,7 +53,7 @@ class WireSprintApp {
   private lastTimestamp = performance.now();
   private totalTime = 0;
 
-  constructor() {
+  constructor(cityAssets: CityAssetLibrary | null) {
     const appEl = document.getElementById('app');
     if (!appEl) {
       throw new Error('#app コンテナ要素が見つかりません。');
@@ -77,7 +78,7 @@ class WireSprintApp {
     this.scene = new THREE.Scene();
     this.environment = new WorldEnvironment(this.scene);
     this.worldBuilder = new WorldBuilder(this.scene);
-    this.worldData = this.worldBuilder.buildOpenWorld('OPEN-CITY-01');
+    this.worldData = this.worldBuilder.buildOpenWorld('OPEN-CITY-01', cityAssets);
 
     // 2. 物理・カメラ・エンティティ初期化
     this.physics = new SwingPhysics(this.worldData.spawnPosition);
@@ -473,5 +474,13 @@ class WireSprintApp {
 }
 
 window.addEventListener('DOMContentLoaded', () => {
-  new WireSprintApp();
+  void (async () => {
+    let cityAssets: CityAssetLibrary | null = null;
+    try {
+      cityAssets = await CityAssetLibrary.load('/models/city_assets.glb');
+    } catch (err) {
+      console.warn('city_assets.glb の読み込みに失敗したためプロシージャルモデルを使用します:', err);
+    }
+    new WireSprintApp(cityAssets);
+  })();
 });

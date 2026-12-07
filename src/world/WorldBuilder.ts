@@ -2,6 +2,11 @@ import * as THREE from 'three';
 import { PHYSICS_CONFIG } from '../config/physicsConfig';
 import { SeededPRNG } from '../core/PRNG';
 import { CollisionGrid } from '../physics/CollisionGrid';
+import {
+  type AssetInstanceTransform,
+  type CityAssetLibrary,
+  computeWorldAABBFromBox,
+} from './CityAssetLibrary';
 import { CITY_GROUND_Y, CityBuilder } from './CityBuilder';
 import { createBuildingFacadeTexture, createGrassTexture } from './CityTextures';
 import type { AnchorNode, BoostRingData, ColliderAABB, PlatformBox, WorldData } from './types';
@@ -14,6 +19,10 @@ interface TowerSpec {
   baseY: number;
   h: number;
   colorIndex: number;
+  yaw: number;
+  assetName?: 'Building_Tower' | 'Building_Tall';
+  transform?: AssetInstanceTransform;
+  worldBox?: THREE.Box3;
 }
 
 interface ArchSpec {
@@ -96,7 +105,7 @@ export class WorldBuilder {
   /**
    * シード値から決定論的に3Dオープンワールドを生成してシーンに構築する
    */
-  public buildOpenWorld(seed: string = 'OPEN-CITY-01'): WorldData {
+  public buildOpenWorld(seed: string = 'OPEN-CITY-01', assets?: CityAssetLibrary | null): WorldData {
     this.clearRoot();
     this.ringVisuals.length = 0;
     this.anchorCoreInst = null;
@@ -205,7 +214,10 @@ export class WorldBuilder {
       }
     }
 
-    // 4. 高層ランドマークタワー群（側面・頂上アンカー用、元のPRNG消費順を維持）
+    // 4. 高層ランドマークタワー群（GLB アセット利用可能時は Building_Tower / Building_Tall へ差し替え＆実バウンディングボックス連動）
+    const useTowerAssets = Boolean(
+      assets?.hasAsset('Building_Tower') && assets.hasAsset('Building_Tall')
+    );
     const towerCount = 84;
     for (let i = 0; i < towerCount; i += 1) {
       const angle = prng.range(0, Math.PI * 2);
@@ -220,6 +232,26 @@ export class WorldBuilder {
       const baseY = -52;
       const topY = prng.range(48, 175);
       const h = topY - baseY;
+      const yaw = (i % 4) * (Math.PI * 0.5);
+
+      let assetName: 'Building_Tower' | 'Building_Tall' | undefined;
+      let transform: AssetInstanceTransform | undefined;
+      let worldBox: THREE.Box3 | undefined;
+
+      if (useTowerAssets && assets) {
+        const drawH = topY - CITY_GROUND_Y;
+        assetName = drawH >= 145 || i % 2 === 0 ? 'Building_Tower' : 'Building_Tall';
+        const tpl = assets.getTemplate(assetName);
+        if (tpl) {
+          const sx = w / Math.max(tpl.baseSize.x, 0.01);
+          const sz = d / Math.max(tpl.baseSize.z, 0.01);
+          const sy = drawH / Math.max(tpl.baseSize.y, 0.01);
+          const pos = new THREE.Vector3(tx, CITY_GROUND_Y, tz);
+          const scale = new THREE.Vector3(sx, sy, sz);
+          transform = { position: pos, rotationY: yaw, scale };
+          worldBox = computeWorldAABBFromBox(tpl.baseBox, pos, yaw, scale);
+        }
+      }
 
       towers.push({
         x: tx,
@@ -229,17 +261,26 @@ export class WorldBuilder {
         baseY,
         h,
         colorIndex: i % 4,
+        yaw,
+        assetName,
+        transform,
+        worldBox,
       });
 
+      const actualTopY = worldBox ? worldBox.max.y : topY;
+      const actualHalfW = worldBox ? (worldBox.max.x - worldBox.min.x) * 0.5 : w * 0.5;
+      const actualHalfD = worldBox ? (worldBox.max.z - worldBox.min.z) * 0.5 : d * 0.5;
+
       if (i % 2 === 0 || radius < 420) {
-        addAnchor(tx, topY + 24, tz, 'tower');
+        addAnchor(tx, actualTopY + 24, tz, 'tower');
       }
       if (topY > 95 && i % 3 === 0) {
         const sideAngle = prng.range(0, Math.PI * 2);
+        const radialClear = Math.max(actualHalfW, actualHalfD) * 1.15 + 14;
         addAnchor(
-          tx + Math.cos(sideAngle) * (w * 0.75 + 14),
-          topY - 28,
-          tz + Math.sin(sideAngle) * (d * 0.75 + 14),
+          tx + Math.cos(sideAngle) * radialClear,
+          actualTopY - 28,
+          tz + Math.sin(sideAngle) * radialClear,
           'tower'
         );
       }
@@ -257,34 +298,51 @@ export class WorldBuilder {
     for (const spot of islandSpots) {
       const half = new THREE.Vector3(18, 2, 18);
       platforms.push({ center: spot, halfSize: half });
-      this.buildFloatingIslandVisual(spot, half);
+      this.buildFloatingIslandVisual(spot, half, assets);
       addAnchor(spot.x, spot.y + 34, spot.z, 'floating');
     }
 
     // 6. 実メッシュ生成（InstancedMesh活用でドローコール削減）
-    this.buildTowersInstanced(towers);
+    if (useTowerAssets && assets) {
+      this.buildTowersFromAssets(towers, assets);
+    } else {
+      this.buildTowersInstanced(towers);
+    }
     this.buildArchesInstanced(arches);
-    this.buildAnchorsInstanced(anchors);
     this.buildBoostRingsVisual(boostRings);
 
     // 7. 地上ローポリ街並み（道路・横断歩道・歩道・建物・公園・車・NPC）を構築し全AABBを収集
     const colliders: ColliderAABB[] = [];
     let nextColliderId = 1;
 
-    // 7a. 高層タワー群 AABB
+    // 7a. 高層タワー群 AABB（モデル配置後の実バウンディングボックスへ自動調整）
     for (let i = 0; i < towers.length; i += 1) {
       const t = towers[i];
-      colliders.push({
-        id: nextColliderId,
-        minX: t.x - t.w * 0.5,
-        maxX: t.x + t.w * 0.5,
-        minY: CITY_GROUND_Y,
-        maxY: t.baseY + t.h,
-        minZ: t.z - t.d * 0.5,
-        maxZ: t.z + t.d * 0.5,
-        kind: 'tower',
-        grappleable: true,
-      });
+      if (t.worldBox) {
+        colliders.push({
+          id: nextColliderId,
+          minX: t.worldBox.min.x,
+          maxX: t.worldBox.max.x,
+          minY: t.worldBox.min.y,
+          maxY: t.worldBox.max.y,
+          minZ: t.worldBox.min.z,
+          maxZ: t.worldBox.max.z,
+          kind: 'tower',
+          grappleable: true,
+        });
+      } else {
+        colliders.push({
+          id: nextColliderId,
+          minX: t.x - t.w * 0.5,
+          maxX: t.x + t.w * 0.5,
+          minY: CITY_GROUND_Y,
+          maxY: t.baseY + t.h,
+          minZ: t.z - t.d * 0.5,
+          maxZ: t.z + t.d * 0.5,
+          kind: 'tower',
+          grappleable: true,
+        });
+      }
       nextColliderId += 1;
     }
 
@@ -358,8 +416,37 @@ export class WorldBuilder {
       towers,
       arches,
       colliders,
-      nextColliderId
+      nextColliderId,
+      assets
     );
+
+    // 7f. 隣接する建物・タワー内部にアンカーが埋まっていないか検証し、埋まっている場合は屋上より上へ逃がす
+    const margin = 2.0;
+    for (let pass = 0; pass < 4; pass += 1) {
+      let moved = false;
+      for (let i = 0; i < anchors.length; i += 1) {
+        const pos = anchors[i].position;
+        for (let j = 0; j < colliders.length; j += 1) {
+          const c = colliders[j];
+          if (c.kind !== 'tower' && c.kind !== 'building') continue;
+          if (
+            pos.x >= c.minX - margin &&
+            pos.x <= c.maxX + margin &&
+            pos.y >= c.minY - margin &&
+            pos.y <= c.maxY + margin &&
+            pos.z >= c.minZ - margin &&
+            pos.z <= c.maxZ + margin
+          ) {
+            pos.y = c.maxY + 16;
+            moved = true;
+          }
+        }
+      }
+      if (!moved) break;
+    }
+
+    // アンカー最終座標が確定した後にメッシュインスタンスを構築
+    this.buildAnchorsInstanced(anchors);
 
     const collisionGrid = new CollisionGrid(colliders, 60);
 
@@ -565,7 +652,11 @@ export class WorldBuilder {
     }
   }
 
-  private buildFloatingIslandVisual(center: THREE.Vector3, half: THREE.Vector3): void {
+  private buildFloatingIslandVisual(
+    center: THREE.Vector3,
+    half: THREE.Vector3,
+    assets?: CityAssetLibrary | null
+  ): void {
     // 下部の明るい石材ベース
     const geo = new THREE.BoxGeometry(half.x * 2, half.y * 2, half.z * 2);
     const mat = new THREE.MeshStandardMaterial({
@@ -600,16 +691,34 @@ export class WorldBuilder {
     trim.position.set(center.x, center.y + half.y - 0.15, center.z);
     this.rootGroup.add(trim);
 
-    // テラス隅のアクセント木（当たり判定外周端に配置）
+    // テラス隅のアクセント木（GLB の Prop_Tree へ差し替え、未読込時のみフォールバック）
+    const spots: [number, number, number][] = [
+      [-half.x + 3.2, -half.z + 3.2, 0.4],
+      [half.x - 3.2, half.z - 3.2, 2.3],
+    ];
+
+    if (assets?.hasAsset('Prop_Tree')) {
+      for (const [ox, oz, rot] of spots) {
+        const treeObj = assets.cloneAsset('Prop_Tree', {
+          castShadow: true,
+          receiveShadow: true,
+        });
+        if (treeObj) {
+          treeObj.position.set(center.x + ox, center.y + half.y + 0.3, center.z + oz);
+          treeObj.rotation.y = rot;
+          treeObj.scale.setScalar(1.05);
+          this.rootGroup.add(treeObj);
+        }
+      }
+      return;
+    }
+
     const trunkMat = new THREE.MeshStandardMaterial({ color: 0x8c5e3c, roughness: 0.9, flatShading: true });
     const leafMat = new THREE.MeshStandardMaterial({ color: 0x67cb4e, roughness: 0.88, flatShading: true });
     const trunkGeo = new THREE.CylinderGeometry(0.32, 0.45, 2.6, 6);
     const crownGeo = new THREE.IcosahedronGeometry(1.9, 1);
 
-    for (const [ox, oz] of [
-      [-half.x + 3.2, -half.z + 3.2],
-      [half.x - 3.2, half.z - 3.2],
-    ]) {
+    for (const [ox, oz] of spots) {
       const trunk = new THREE.Mesh(trunkGeo, trunkMat);
       trunk.position.set(center.x + ox, center.y + half.y + 1.5, center.z + oz);
       trunk.castShadow = true;
@@ -619,6 +728,38 @@ export class WorldBuilder {
       crown.position.set(center.x + ox, center.y + half.y + 3.8, center.z + oz);
       crown.castShadow = true;
       this.rootGroup.add(crown);
+    }
+  }
+
+  /**
+   * 高層ランドマークタワー群を GLB の Building_Tower / Building_Tall で InstancedMesh 配置する
+   */
+  private buildTowersFromAssets(towers: readonly TowerSpec[], assets: CityAssetLibrary): void {
+    const towerTransforms: AssetInstanceTransform[] = [];
+    const tallTransforms: AssetInstanceTransform[] = [];
+
+    for (const t of towers) {
+      if (!t.transform || !t.assetName) continue;
+      if (t.assetName === 'Building_Tower') {
+        towerTransforms.push(t.transform);
+      } else {
+        tallTransforms.push(t.transform);
+      }
+    }
+
+    if (towerTransforms.length > 0) {
+      const g = assets.buildInstancedGroup('Building_Tower', towerTransforms, {
+        castShadow: true,
+        receiveShadow: true,
+      });
+      if (g) this.rootGroup.add(g);
+    }
+    if (tallTransforms.length > 0) {
+      const g = assets.buildInstancedGroup('Building_Tall', tallTransforms, {
+        castShadow: true,
+        receiveShadow: true,
+      });
+      if (g) this.rootGroup.add(g);
     }
   }
 
