@@ -98,6 +98,15 @@ body,
   color: var(--text-dim);
 }
 
+.hud-kills {
+  margin-top: 4px;
+  font-size: 13px;
+  font-weight: 800;
+  letter-spacing: 0.06em;
+  color: #ff6b7d;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+}
+
 .hud-top-right {
   position: absolute;
   top: calc(16px + env(safe-area-inset-top));
@@ -497,6 +506,166 @@ body,
 
 .banner-warn {
   color: #ff6b6b;
+}
+
+.banner-kill {
+  color: #ff4d6d;
+}
+
+/* バレットタイム照準枠＆集中ゲージ */
+.aim-vignette {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  box-shadow: inset 0 0 80px rgba(255, 59, 88, 0.25);
+  border: 2px solid rgba(255, 77, 109, 0.45);
+  transition: box-shadow 0.15s ease;
+}
+
+.aim-vignette.slowmo {
+  box-shadow: inset 0 0 110px rgba(34, 211, 238, 0.35), inset 0 0 42px rgba(255, 59, 88, 0.3);
+  border-color: rgba(34, 211, 238, 0.65);
+}
+
+.focus-wrap {
+  position: absolute;
+  bottom: calc(24px + env(safe-area-inset-bottom));
+  left: 50%;
+  transform: translateX(-50%);
+  width: 220px;
+  background: rgba(12, 24, 48, 0.78);
+  border: 1.5px solid rgba(255, 255, 255, 0.35);
+  border-radius: 10px;
+  padding: 5px 10px 7px;
+  text-align: center;
+}
+
+.focus-label {
+  font-size: 10px;
+  font-weight: 800;
+  letter-spacing: 0.14em;
+  color: #cbdcf0;
+  margin-bottom: 4px;
+}
+
+.focus-wrap.active .focus-label {
+  color: #22d3ee;
+}
+
+.focus-bar {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  overflow: hidden;
+}
+
+.focus-fill {
+  width: 100%;
+  height: 100%;
+  background: linear-gradient(90deg, #22d3ee, #ff4d6d);
+  transition: width 0.05s linear;
+}
+
+/* 敵専用ロックオンサイト（赤色） */
+.enemy-reticle {
+  position: absolute;
+  top: 0;
+  left: 0;
+  width: 78px;
+  height: 78px;
+  will-change: transform;
+}
+
+.enemy-lock-label {
+  position: absolute;
+  top: -24px;
+  left: 50%;
+  transform: translateX(-50%);
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 900;
+  letter-spacing: 0.12em;
+  color: #ff4d6d;
+  -webkit-text-stroke: 2px #0b1324;
+  paint-order: stroke fill;
+  text-shadow: 0 2px 0 #0b1324;
+}
+
+.enemy-ring {
+  position: absolute;
+  inset: 8px;
+  border: 3px solid #ff3b58;
+  border-radius: 50%;
+  box-shadow:
+    0 0 0 2px #0b1324,
+    0 0 18px rgba(255, 59, 88, 0.9);
+  animation: reticle-spin 1.8s linear infinite reverse;
+}
+
+.enemy-corner {
+  position: absolute;
+  width: 15px;
+  height: 15px;
+  border-color: #ffd43b;
+  border-style: solid;
+  filter: drop-shadow(0 0 2px #0b1324);
+}
+
+.enemy-corner.tl {
+  top: 0;
+  left: 0;
+  border-width: 3px 0 0 3px;
+}
+
+.enemy-corner.tr {
+  top: 0;
+  right: 0;
+  border-width: 3px 3px 0 0;
+}
+
+.enemy-corner.bl {
+  bottom: 0;
+  left: 0;
+  border-width: 0 0 3px 3px;
+}
+
+.enemy-corner.br {
+  bottom: 0;
+  right: 0;
+  border-width: 0 3px 3px 0;
+}
+
+.enemy-hp-bar {
+  position: absolute;
+  bottom: -10px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 48px;
+  height: 5px;
+  background: rgba(11, 19, 36, 0.85);
+  border: 1px solid rgba(255, 255, 255, 0.6);
+  border-radius: 999px;
+  overflow: hidden;
+}
+
+.enemy-hp-fill {
+  width: 100%;
+  height: 100%;
+  background: #ff3b58;
+}
+
+.enemy-dist {
+  position: absolute;
+  bottom: -27px;
+  left: 50%;
+  transform: translateX(-50%);
+  font-family: 'Consolas', monospace;
+  font-size: 12px;
+  font-weight: 900;
+  color: #ffffff;
+  -webkit-text-stroke: 2px #0b1324;
+  paint-order: stroke fill;
 }
 
 @keyframes banner-pop {

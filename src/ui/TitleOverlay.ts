@@ -53,6 +53,14 @@ export class TitleOverlay {
             <span class="guide-desc">PERFECT RELEASE 超加速！</span>
           </div>
           <div class="guide-item">
+            <span class="guide-key">右クリック長押し</span>
+            <span class="guide-desc">空飛ぶ敵を自動照準＆空中スロー</span>
+          </div>
+          <div class="guide-item">
+            <span class="guide-key">照準中に左クリック</span>
+            <span class="guide-desc">プラズマ弾で敵を撃墜＆加速！</span>
+          </div>
+          <div class="guide-item">
             <span class="guide-key">WASD / マウス</span>
             <span class="guide-desc">空中微調整 / 3D視点操作</span>
           </div>

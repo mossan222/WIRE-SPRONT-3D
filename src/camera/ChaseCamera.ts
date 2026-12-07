@@ -14,6 +14,7 @@ export class ChaseCamera {
   private fovKick = 0;
   private shakeIntensity = 0;
   private currentRoll = 0;
+  private currentAimBlend = 0;
 
   private readonly forward = new THREE.Vector3(0, 0, -1);
   private readonly right = new THREE.Vector3(1, 0, 0);
@@ -58,6 +59,7 @@ export class ChaseCamera {
     this.fovKick = 0;
     this.shakeIntensity = 0;
     this.currentRoll = 0;
+    this.currentAimBlend = 0;
     this.updateForwardVector();
     this.currentCamPos
       .copy(playerPos)
@@ -100,31 +102,40 @@ export class ChaseCamera {
   }
 
   /**
-   * プレイ中のTPSビハインド追従カメラを更新する（建物の裏へのめり込み防止付き）
+   * プレイ中のTPSビハインド追従カメラを更新する（建物めり込み防止＋肩越し照準ズーム対応）
    */
   public updatePlay(
     dt: number,
     playerPos: THREE.Vector3,
     velocity: THREE.Vector3,
     lateralAccel: THREE.Vector3,
-    collisionGrid?: CollisionGrid
+    collisionGrid?: CollisionGrid,
+    aimMode = false
   ): void {
     this.updateForwardVector();
+
+    this.currentAimBlend = THREE.MathUtils.lerp(
+      this.currentAimBlend,
+      aimMode ? 1 : 0,
+      Math.min(1, dt * 14)
+    );
 
     const speed = velocity.length();
     const speedRatio = THREE.MathUtils.clamp(speed / (PHYSICS_CONFIG.MAX_SPEED * 0.85), 0, 1);
 
-    // 速度に応じた距離・FOVスケール
-    const camDist = THREE.MathUtils.lerp(
+    // 速度に応じた距離・FOVスケール（照準中は肩越しズーム）
+    const baseDist = THREE.MathUtils.lerp(
       PHYSICS_CONFIG.CAMERA_DISTANCE_BASE,
       PHYSICS_CONFIG.CAMERA_DISTANCE_MAX,
       speedRatio
     );
+    const camDist = THREE.MathUtils.lerp(baseDist, 5.4, this.currentAimBlend);
 
     this.targetPos
       .copy(playerPos)
       .addScaledVector(this.forward, -camDist)
-      .add(new THREE.Vector3(0, PHYSICS_CONFIG.CAMERA_HEIGHT, 0));
+      .addScaledVector(this.right, 1.25 * this.currentAimBlend)
+      .add(new THREE.Vector3(0, PHYSICS_CONFIG.CAMERA_HEIGHT - 0.35 * this.currentAimBlend, 0));
 
     // 建物へのカメラめり込み防止（プレイヤー頭部〜カメラ位置間のレイキャスト）
     let blockedByWall = false;
@@ -158,26 +169,32 @@ export class ChaseCamera {
       this.shakeIntensity = Math.max(0, this.shakeIntensity - dt * 2.4);
     }
 
-    // 注視点（機体より少し前方を見ることで視界を開く）
+    // 注視点（肩越し時はやや右＆前方に合わせて画面中央の敵照準を揃える）
     this.lookTarget
       .copy(playerPos)
-      .addScaledVector(this.forward, 10)
+      .addScaledVector(this.forward, 10 + 4 * this.currentAimBlend)
+      .addScaledVector(this.right, 0.5 * this.currentAimBlend)
       .add(new THREE.Vector3(0, 1.0, 0));
     this.camera.lookAt(this.lookTarget);
 
     // 遠心力によるカメラロール（左右バンク）
     const sideAccel = lateralAccel.dot(this.right);
     const maxRollRad = THREE.MathUtils.degToRad(PHYSICS_CONFIG.CAMERA_MAX_ROLL_DEG);
-    const desiredRoll = THREE.MathUtils.clamp(-sideAccel * 0.0025, -maxRollRad, maxRollRad);
+    const desiredRoll =
+      THREE.MathUtils.clamp(-sideAccel * 0.0025, -maxRollRad, maxRollRad) *
+      (1 - this.currentAimBlend * 0.65);
     this.currentRoll = THREE.MathUtils.lerp(this.currentRoll, desiredRoll, Math.min(1, dt * 8));
     this.camera.rotateZ(this.currentRoll);
 
-    // 動的FOV + キック減衰
+    // 動的FOV + 照準ズーム + キック減衰
     this.fovKick = Math.max(0, this.fovKick - dt * 22);
-    const desiredFov =
-      THREE.MathUtils.lerp(PHYSICS_CONFIG.FOV_BASE, PHYSICS_CONFIG.FOV_MAX, speedRatio) +
-      this.fovKick;
-    this.currentFov = THREE.MathUtils.lerp(this.currentFov, desiredFov, Math.min(1, dt * 10));
+    const desiredFov = Math.max(
+      54,
+      THREE.MathUtils.lerp(PHYSICS_CONFIG.FOV_BASE, PHYSICS_CONFIG.FOV_MAX, speedRatio) -
+        14 * this.currentAimBlend +
+        this.fovKick
+    );
+    this.currentFov = THREE.MathUtils.lerp(this.currentFov, desiredFov, Math.min(1, dt * 11));
 
     if (Math.abs(this.camera.fov - this.currentFov) > 0.02) {
       this.camera.fov = this.currentFov;

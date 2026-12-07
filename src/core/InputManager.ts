@@ -7,6 +7,11 @@ export interface InputFrame {
   swingHeld: boolean;
   swingJustPressed: boolean;
   swingJustReleased: boolean;
+  aimHeld: boolean;
+  aimJustPressed: boolean;
+  aimJustReleased: boolean;
+  firePressed: boolean;
+  fireHeld: boolean;
   jumpPressed: boolean;
   retryPressed: boolean;
   lookDeltaX: number;
@@ -22,6 +27,11 @@ export class InputManager {
   private spaceSwingHeld = false;
   private touchSwingHeld = false;
   private prevSwingHeld = false;
+
+  private rightAimHeld = false;
+  private prevAimHeld = false;
+  private fireHeld = false;
+  private fireQueued = false;
 
   private retryQueued = false;
   private lookDeltaX = 0;
@@ -60,6 +70,11 @@ export class InputManager {
       this.mouseSwingHeld = false;
       this.spaceSwingHeld = false;
       this.touchSwingHeld = false;
+      this.prevSwingHeld = false;
+      this.rightAimHeld = false;
+      this.prevAimHeld = false;
+      this.fireHeld = false;
+      this.fireQueued = false;
       this.keys.clear();
       this.lookDeltaX = 0;
       this.lookDeltaY = 0;
@@ -121,6 +136,15 @@ export class InputManager {
     const swingJustReleased = !swingHeld && this.prevSwingHeld;
     this.prevSwingHeld = swingHeld;
 
+    const aimHeld = this.playingActive && this.rightAimHeld;
+    const aimJustPressed = aimHeld && !this.prevAimHeld;
+    const aimJustReleased = !aimHeld && this.prevAimHeld;
+    this.prevAimHeld = aimHeld;
+
+    const firePressed = this.playingActive && this.fireQueued;
+    this.fireQueued = false;
+    const fireHeld = this.playingActive && aimHeld && this.fireHeld;
+
     const jumpPressed = this.playingActive && this.keys.has('Space');
     const retryPressed = this.retryQueued;
     this.retryQueued = false;
@@ -131,6 +155,11 @@ export class InputManager {
       swingHeld,
       swingJustPressed,
       swingJustReleased,
+      aimHeld,
+      aimJustPressed,
+      aimJustReleased,
+      firePressed,
+      fireHeld,
       jumpPressed,
       retryPressed,
       lookDeltaX: this.lookDeltaX,
@@ -170,6 +199,19 @@ export class InputManager {
       this.mouseSwingHeld = false;
       this.spaceSwingHeld = false;
       this.touchSwingHeld = false;
+      this.rightAimHeld = false;
+      this.fireHeld = false;
+      this.fireQueued = false;
+    });
+
+    // 右クリックメニュー抑止
+    this.canvas.addEventListener('contextmenu', (e) => {
+      e.preventDefault();
+    });
+    window.addEventListener('contextmenu', (e) => {
+      if (this.playingActive) {
+        e.preventDefault();
+      }
     });
 
     document.addEventListener('pointerlockchange', () => {
@@ -178,25 +220,45 @@ export class InputManager {
     });
 
     window.addEventListener('mousedown', (e) => {
-      if (!this.playingActive || e.button !== 0) return;
+      if (!this.playingActive) return;
       const target = e.target as HTMLElement | null;
       if (target && target.closest('button, input, .overlay-card')) return;
 
+      if (e.button === 2) {
+        e.preventDefault();
+        if (!this.pointerLocked) {
+          this.requestPointerLock();
+        }
+        this.rightAimHeld = true;
+        return;
+      }
+
+      if (e.button !== 0) return;
       if (!this.pointerLocked) {
         this.requestPointerLock();
       }
-      this.mouseSwingHeld = true;
+      if (this.rightAimHeld) {
+        // 照準中の左クリックは攻撃専用（ワイヤー射出と排他）
+        this.fireQueued = true;
+        this.fireHeld = true;
+      } else {
+        this.mouseSwingHeld = true;
+      }
     });
 
     window.addEventListener('mouseup', (e) => {
-      if (e.button === 0) {
+      if (e.button === 2) {
+        this.rightAimHeld = false;
+        this.fireHeld = false;
+      } else if (e.button === 0) {
         this.mouseSwingHeld = false;
+        this.fireHeld = false;
       }
     });
 
     window.addEventListener('mousemove', (e) => {
       if (!this.playingActive) return;
-      if (this.pointerLocked || e.buttons === 1) {
+      if (this.pointerLocked || (e.buttons & 3) !== 0) {
         this.lookDeltaX += e.movementX;
         this.lookDeltaY += e.movementY;
       }

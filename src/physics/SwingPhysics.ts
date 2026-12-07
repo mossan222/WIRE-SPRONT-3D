@@ -331,6 +331,35 @@ export class SwingPhysics {
   }
 
   /**
+   * 空飛ぶ敵を撃破した際の瞬間ブースト＆コンボ・ゲージ回復を適用する
+   */
+  public applyKillBoost(cameraForward: THREE.Vector3): number {
+    const curSpeed = this.velocity.length();
+    const targetSpeed = Math.min(PHYSICS_CONFIG.MAX_SPEED, Math.max(54, curSpeed + 20));
+
+    if (curSpeed > 4) {
+      _velDir.copy(this.velocity).divideScalar(curSpeed);
+    } else {
+      _velDir.copy(cameraForward);
+      if (_velDir.lengthSq() < 1e-4) _velDir.set(0, 0, -1);
+      _velDir.normalize();
+    }
+    // 空中での浮遊感を維持するため最低限の上向き成分を確保
+    _velDir.y = Math.max(_velDir.y, 0.12);
+    _velDir.normalize();
+
+    this.velocity.copy(_velDir).multiplyScalar(targetSpeed);
+    this.grounded = false;
+    this.combo += 1;
+    this.comboTimer = PHYSICS_CONFIG.COMBO_TIMEOUT;
+    this.boostGauge = Math.min(1, this.boostGauge + 0.42);
+
+    const kmh = this.getSpeedKmh();
+    this.maxSpeedKmh = Math.max(this.maxSpeedKmh, kmh);
+    return kmh;
+  }
+
+  /**
    * ワイヤー未接続時の地上・空中移動処理
    */
   private stepFreeMotion(dt: number, jumpPressed: boolean, wishDir: THREE.Vector3): void {

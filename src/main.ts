@@ -1,5 +1,7 @@
 import * as THREE from 'three';
 import { ChaseCamera } from './camera/ChaseCamera';
+import { CombatRenderer } from './combat/CombatRenderer';
+import { COMBAT_CONFIG, CombatSystem, type EnemyLockTarget } from './combat/CombatSystem';
 import { PHYSICS_CONFIG } from './config/physicsConfig';
 import { InputManager } from './core/InputManager';
 import { SoundEngine } from './core/SoundEngine';
@@ -29,6 +31,8 @@ class WireSprintApp {
   private readonly chaseCamera: ChaseCamera;
   private readonly playerAvatar: PlayerAvatar;
   private readonly wireRenderer: WireRenderer;
+  private readonly combatSystem: CombatSystem;
+  private readonly combatRenderer: CombatRenderer;
   private readonly physics: SwingPhysics;
   private readonly sound: SoundEngine;
   private readonly input: InputManager;
@@ -42,6 +46,8 @@ class WireSprintApp {
   private gameState: GameState = 'title';
   private sensitivity = 1.0;
   private lockTarget: LockOnTarget | null = null;
+  private enemyLock: EnemyLockTarget | null = null;
+  private hitstopTimer = 0;
   private accumulator = 0;
   private lastTimestamp = performance.now();
   private totalTime = 0;
@@ -80,6 +86,8 @@ class WireSprintApp {
     this.playerAvatar = new PlayerAvatar(this.scene);
     this.playerAvatar.resetTrail(this.physics.position);
     this.wireRenderer = new WireRenderer(this.scene);
+    this.combatSystem = new CombatSystem(this.worldData.seed);
+    this.combatRenderer = new CombatRenderer(this.scene, this.combatSystem.enemies);
 
     // 3. サウンド・入力・UI初期化
     this.sound = new SoundEngine();
@@ -166,6 +174,10 @@ class WireSprintApp {
 
   private retryFromStart(): void {
     this.physics.reset();
+    this.combatSystem.reset(this.worldData.seed);
+    this.combatRenderer.syncEnemies(this.combatSystem.enemies);
+    this.enemyLock = null;
+    this.hitstopTimer = 0;
     this.chaseCamera.reset(this.physics.position);
     this.playerAvatar.resetTrail(this.physics.position);
     this.wireRenderer.update(
@@ -195,9 +207,18 @@ class WireSprintApp {
     if (this.gameState === 'playing') {
       this.updatePlaying(frameDt);
     } else {
-      // タイトル画面・ポーズ中は美しいオープンワールドを背後に描画
+      // タイトル画面・ポーズ中は美しいオープンワールドと空飛ぶ敵を背後に描画
       this.chaseCamera.updateDemoOrbit(this.totalTime, this.worldData.spawnPosition);
       this.environment.update(this.totalTime, this.chaseCamera.camera.position);
+      this.combatSystem.update(frameDt, false, this.worldData.spawnPosition, null);
+      this.combatRenderer.update(
+        frameDt,
+        this.totalTime,
+        this.chaseCamera.camera,
+        this.combatSystem.enemies,
+        this.combatSystem.projectiles,
+        null
+      );
       this.worldBuilder.updateVisuals(frameDt, this.totalTime, this.chaseCamera.camera, null, null);
       this.speedLines.update(frameDt, 0, false);
     }
@@ -226,6 +247,22 @@ class WireSprintApp {
 
     const camForward = this.chaseCamera.getForward();
 
+    // バレットタイム照準突入音
+    if (frameInput.aimJustPressed && this.combatSystem.canActivateSlowMo()) {
+      this.sound.playAimEnter();
+    }
+
+    // 照準中は空飛ぶ敵を自動ロックオン、通常時はワイヤーアンカーを探索
+    if (frameInput.aimHeld) {
+      this.enemyLock = this.combatSystem.findBestEnemyTarget(
+        this.physics.position,
+        camForward,
+        this.enemyLock?.enemy.id ?? null
+      );
+    } else {
+      this.enemyLock = null;
+    }
+
     // ロックオンターゲット探索（空中アンカー＋建物壁面/角アンカー）
     this.lockTarget = findBestAnchor(
       this.physics.position,
@@ -236,7 +273,22 @@ class WireSprintApp {
       this.worldData.collisionGrid
     );
 
-    // ワイヤー射出・解放処理
+    // 照準中の左クリック攻撃（ホーミングプラズマ弾発射）
+    if (frameInput.aimHeld && (frameInput.firePressed || frameInput.fireHeld)) {
+      this.playerAvatar.getWireOriginWorldPosition(this.wireStartPos);
+      if (
+        this.combatSystem.fireShot(
+          this.wireStartPos,
+          camForward,
+          this.enemyLock?.enemy.id ?? null
+        )
+      ) {
+        this.sound.playPlasmaShot();
+        this.chaseCamera.triggerBoostKick(0.18);
+      }
+    }
+
+    // ワイヤー射出・解放処理（Spaceキーでも常時操作可能）
     if (frameInput.swingJustPressed && !this.physics.wire.active && this.lockTarget) {
       if (this.physics.attachWire(this.lockTarget.anchor)) {
         this.sound.playWireAttach();
@@ -261,8 +313,46 @@ class WireSprintApp {
       }
     }
 
+    // ヒットストップ減衰
+    let worldDt = frameDt;
+    if (this.hitstopTimer > 0) {
+      this.hitstopTimer = Math.max(0, this.hitstopTimer - frameDt);
+      worldDt = 0;
+    }
+
+    // バレットタイム・敵巡回・弾道誘導・命中撃破判定
+    const combatRes = this.combatSystem.update(
+      worldDt > 0 ? frameDt : frameDt * 0.12,
+      frameInput.aimHeld,
+      this.physics.position,
+      this.enemyLock?.enemy.id ?? null
+    );
+
+    for (const hitEv of combatRes.hits) {
+      this.sound.playEnemyHit();
+      this.combatRenderer.spawnHitSpark(hitEv.position);
+      this.hitstopTimer = Math.max(this.hitstopTimer, COMBAT_CONFIG.HITSTOP_HIT);
+      this.chaseCamera.triggerBoostKick(0.25);
+    }
+
+    for (const killEv of combatRes.kills) {
+      const afterKmh = this.physics.applyKillBoost(camForward);
+      this.sound.playEnemyDestroy(killEv.airCombo);
+      this.combatRenderer.spawnExplosion(killEv.position, killEv.archetype === 'scout');
+      this.chaseCamera.triggerBoostKick(0.95);
+      this.speedLines.triggerFlash('255, 77, 109', 0.48);
+      this.hitstopTimer = Math.max(this.hitstopTimer, COMBAT_CONFIG.HITSTOP_KILL);
+      const label =
+        killEv.airCombo >= 2
+          ? `${killEv.airCombo}x AIR COMBO! ${Math.round(afterKmh)} km/h`
+          : `DESTROYED! +BOOST`;
+      this.hud.showBanner(label, 'kill');
+    }
+
+    const simDt = worldDt * combatRes.timeScale;
+
     // 固定タイムステップ物理ステップ
-    this.accumulator += frameDt;
+    this.accumulator += simDt;
     while (this.accumulator >= PHYSICS_CONFIG.FIXED_DT) {
       const ringEvents = this.physics.step(
         PHYSICS_CONFIG.FIXED_DT,
@@ -299,19 +389,21 @@ class WireSprintApp {
       this.accumulator -= PHYSICS_CONFIG.FIXED_DT;
     }
 
-    // カメラ・機体・ワイヤー・ワールド演出更新
+    // カメラ・機体・ワイヤー・敵・ワールド演出更新
     this.chaseCamera.updatePlay(
       frameDt,
       this.physics.position,
       this.physics.velocity,
       this.physics.lateralAccel,
-      this.worldData.collisionGrid
+      this.worldData.collisionGrid,
+      frameInput.aimHeld
     );
 
     this.environment.update(this.totalTime, this.physics.position);
 
+    const visualDt = simDt > 0 ? simDt : frameDt * 0.12;
     this.playerAvatar.update(
-      frameDt,
+      visualDt,
       this.physics.position,
       this.physics.velocity,
       this.chaseCamera.getForward(),
@@ -330,11 +422,20 @@ class WireSprintApp {
       this.physics.wire.anchorNormal
     );
 
-    this.worldBuilder.updateVisuals(
-      frameDt,
+    this.combatRenderer.update(
+      visualDt,
       this.totalTime,
       this.chaseCamera.camera,
-      this.physics.wire.active ? null : this.lockTarget?.anchor ?? null,
+      this.combatSystem.enemies,
+      this.combatSystem.projectiles,
+      this.enemyLock?.enemy.id ?? null
+    );
+
+    this.worldBuilder.updateVisuals(
+      visualDt,
+      this.totalTime,
+      this.chaseCamera.camera,
+      this.physics.wire.active || frameInput.aimHeld ? null : this.lockTarget?.anchor ?? null,
       this.physics.wire.active ? this.physics.wire.anchorPosition : null
     );
 
@@ -358,6 +459,12 @@ class WireSprintApp {
       sweetSpot: this.physics.wire.sweetSpot,
       releaseAngleDeg: this.physics.wire.releaseAngleDeg,
       lockTarget: this.lockTarget,
+      kills: this.combatSystem.kills,
+      airCombo: this.combatSystem.airCombo,
+      aimHeld: frameInput.aimHeld,
+      slowMoActive: combatRes.slowMoActive,
+      focusGauge: this.combatSystem.focusGauge,
+      enemyLock: this.enemyLock,
       camera: this.chaseCamera.camera,
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,

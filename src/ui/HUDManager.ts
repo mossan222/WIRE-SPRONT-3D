@@ -1,4 +1,5 @@
 import * as THREE from 'three';
+import type { EnemyLockTarget } from '../combat/CombatSystem';
 import { PHYSICS_CONFIG } from '../config/physicsConfig';
 import { APP_VERSION } from '../config/version';
 import type { LockOnTarget } from '../physics/LockOnSystem';
@@ -11,6 +12,7 @@ export class HUDManager {
   private readonly root: HTMLElement;
   private readonly timerEl: HTMLElement;
   private readonly bestSpeedEl: HTMLElement;
+  private readonly killsEl: HTMLElement;
   private readonly speedNumEl: HTMLElement;
   private readonly speedCardEl: HTMLElement;
   private readonly comboEl: HTMLElement;
@@ -18,6 +20,12 @@ export class HUDManager {
   private readonly reticleEl: HTMLElement;
   private readonly reticleLabelEl: HTMLElement;
   private readonly reticleDistEl: HTMLElement;
+  private readonly enemyReticleEl: HTMLElement;
+  private readonly enemyDistEl: HTMLElement;
+  private readonly enemyHpFillEl: HTMLElement;
+  private readonly aimVignetteEl: HTMLElement;
+  private readonly focusWrapEl: HTMLElement;
+  private readonly focusFillEl: HTMLElement;
   private readonly sweetArcEl: HTMLElement;
   private readonly sweetNeedleEl: HTMLElement;
   private readonly sweetLabelEl: HTMLElement;
@@ -36,17 +44,22 @@ export class HUDManager {
     this.root = document.createElement('div');
     this.root.className = 'hud-root hidden';
     this.root.innerHTML = `
+      <div class="aim-vignette hidden" id="aim-vignette"></div>
+
       <div class="hud-top-left">
         <div class="hud-panel">
           <div class="hud-label">FREE ROAM TIME</div>
           <div class="hud-timer" id="hud-timer">00:00.00</div>
           <div class="hud-sub">TOP SPEED: <span id="hud-best-speed">0</span> km/h</div>
+          <div class="hud-kills">KILLS: <span id="hud-kills">0</span></div>
         </div>
       </div>
 
       <div class="hud-top-right">
         <div class="hud-hints">
           <span><b>LMB / SPACE</b> スイング</span>
+          <span><b>右クリック長押し</b> 敵照準(スロー)</span>
+          <span><b>照準中 LMB</b> 攻撃</span>
           <span><b>WASD</b> 空中制御</span>
           <span><b>R</b> 即リトライ</span>
           <span><b>M</b> 音切替</span>
@@ -64,6 +77,22 @@ export class HUDManager {
         <div class="reticle-corner bl"></div>
         <div class="reticle-corner br"></div>
         <div class="reticle-dist" id="reticle-dist">48m</div>
+      </div>
+
+      <div class="enemy-reticle hidden" id="enemy-reticle">
+        <div class="enemy-lock-label">TARGET LOCK</div>
+        <div class="enemy-ring"></div>
+        <div class="enemy-corner tl"></div>
+        <div class="enemy-corner tr"></div>
+        <div class="enemy-corner bl"></div>
+        <div class="enemy-corner br"></div>
+        <div class="enemy-hp-bar"><div class="enemy-hp-fill" id="enemy-hp-fill"></div></div>
+        <div class="enemy-dist" id="enemy-dist">64m</div>
+      </div>
+
+      <div class="focus-wrap hidden" id="focus-wrap">
+        <div class="focus-label">FOCUS SLOW-MO</div>
+        <div class="focus-bar"><div class="focus-fill" id="focus-fill"></div></div>
       </div>
 
       <div class="sweet-arc hidden" id="sweet-arc">
@@ -103,6 +132,7 @@ export class HUDManager {
 
     this.timerEl = this.root.querySelector('#hud-timer')!;
     this.bestSpeedEl = this.root.querySelector('#hud-best-speed')!;
+    this.killsEl = this.root.querySelector('#hud-kills')!;
     this.speedNumEl = this.root.querySelector('#hud-speed')!;
     this.speedCardEl = this.root.querySelector('#speed-card')!;
     this.comboEl = this.root.querySelector('#hud-combo')!;
@@ -110,6 +140,12 @@ export class HUDManager {
     this.reticleEl = this.root.querySelector('#lockon-reticle')!;
     this.reticleLabelEl = this.root.querySelector('#reticle-lock-label')!;
     this.reticleDistEl = this.root.querySelector('#reticle-dist')!;
+    this.enemyReticleEl = this.root.querySelector('#enemy-reticle')!;
+    this.enemyDistEl = this.root.querySelector('#enemy-dist')!;
+    this.enemyHpFillEl = this.root.querySelector('#enemy-hp-fill')!;
+    this.aimVignetteEl = this.root.querySelector('#aim-vignette')!;
+    this.focusWrapEl = this.root.querySelector('#focus-wrap')!;
+    this.focusFillEl = this.root.querySelector('#focus-fill')!;
     this.sweetArcEl = this.root.querySelector('#sweet-arc')!;
     this.sweetNeedleEl = this.root.querySelector('#sweet-needle')!;
     this.sweetLabelEl = this.root.querySelector('#sweet-label')!;
@@ -151,7 +187,7 @@ export class HUDManager {
   /**
    * 画面中央上部にアクション通知バナーを表示する
    */
-  public showBanner(text: string, variant: 'perfect' | 'good' | 'ring' | 'warn'): void {
+  public showBanner(text: string, variant: 'perfect' | 'good' | 'ring' | 'warn' | 'kill'): void {
     this.bannerEl.textContent = text;
     this.bannerEl.className = 'hud-banner hidden';
     void this.bannerEl.offsetWidth;
@@ -173,6 +209,12 @@ export class HUDManager {
     sweetSpot: SweetSpotTier;
     releaseAngleDeg: number;
     lockTarget: LockOnTarget | null;
+    kills: number;
+    airCombo: number;
+    aimHeld: boolean;
+    slowMoActive: boolean;
+    focusGauge: number;
+    enemyLock: EnemyLockTarget | null;
     camera: THREE.Camera;
     viewportWidth: number;
     viewportHeight: number;
@@ -188,14 +230,29 @@ export class HUDManager {
       sweetSpot,
       releaseAngleDeg,
       lockTarget,
+      kills,
+      airCombo,
+      aimHeld,
+      slowMoActive,
+      focusGauge,
+      enemyLock,
       camera,
       viewportWidth,
       viewportHeight,
     } = params;
 
-    // 0.01秒単位のタイマー表示
+    // 0.01秒単位のタイマー表示＆撃破数
     this.timerEl.textContent = formatTime(elapsedTime);
     this.bestSpeedEl.textContent = String(Math.round(maxSpeedKmh));
+    this.killsEl.textContent = airCombo >= 2 ? `${kills} (${airCombo}x AIR)` : String(kills);
+
+    // 照準バレットタイム＆集中ゲージ
+    this.aimVignetteEl.classList.toggle('hidden', !aimHeld);
+    this.aimVignetteEl.classList.toggle('slowmo', slowMoActive);
+    const showFocus = aimHeld || focusGauge < 0.99;
+    this.focusWrapEl.classList.toggle('hidden', !showFocus);
+    this.focusWrapEl.classList.toggle('active', slowMoActive);
+    this.focusFillEl.style.width = `${Math.round(THREE.MathUtils.clamp(focusGauge, 0, 1) * 100)}%`;
 
     const roundedSpeed = Math.round(speedKmh);
     this.speedNumEl.textContent = String(roundedSpeed);
@@ -248,10 +305,9 @@ export class HUDManager {
       this.sweetArcEl.classList.add('hidden');
     }
 
-    // 3Dロックオンレティクル投影
-    if (lockTarget && !wireActive) {
+    // 3Dロックオンレティクル投影（ワイヤー用）
+    if (lockTarget && !wireActive && !aimHeld) {
       this.projected.copy(lockTarget.anchor.position).project(camera);
-      // カメラ前方にある場合のみ画面表示
       if (this.projected.z < 1) {
         const sx = (this.projected.x * 0.5 + 0.5) * viewportWidth;
         const sy = (-this.projected.y * 0.5 + 0.5) * viewportHeight;
@@ -269,6 +325,28 @@ export class HUDManager {
       }
     } else {
       this.reticleEl.classList.add('hidden');
+    }
+
+    // 敵専用ロックオンサイト投影（右クリック照準時）
+    if (aimHeld && enemyLock && enemyLock.enemy.alive) {
+      this.projected.copy(enemyLock.enemy.position).project(camera);
+      if (this.projected.z < 1) {
+        const sx = (this.projected.x * 0.5 + 0.5) * viewportWidth;
+        const sy = (-this.projected.y * 0.5 + 0.5) * viewportHeight;
+        this.enemyReticleEl.classList.remove('hidden');
+        this.enemyReticleEl.style.transform = `translate3d(${sx.toFixed(1)}px, ${sy.toFixed(1)}px, 0) translate(-50%, -50%)`;
+        this.enemyDistEl.textContent = `${Math.round(enemyLock.distance)}m`;
+        const hpRatio = THREE.MathUtils.clamp(
+          enemyLock.enemy.hp / Math.max(1, enemyLock.enemy.maxHp),
+          0,
+          1
+        );
+        this.enemyHpFillEl.style.width = `${Math.round(hpRatio * 100)}%`;
+      } else {
+        this.enemyReticleEl.classList.add('hidden');
+      }
+    } else {
+      this.enemyReticleEl.classList.add('hidden');
     }
   }
 }
