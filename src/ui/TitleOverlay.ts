@@ -35,7 +35,7 @@ export class TitleOverlay {
       <div class="overlay-card">
         <div class="overlay-header">
           <span class="version-pill">${APP_VERSION}</span>
-          <span class="phase-pill">PHASE 1 // FREE ROAM</span>
+          <span class="phase-pill">LOW-POLY CITY // FREE ROAM</span>
         </div>
 
         <h1 class="game-logo" id="overlay-title">${APP_NAME}</h1>

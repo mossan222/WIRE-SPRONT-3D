@@ -2,7 +2,7 @@
  * アプリケーションバージョン定数
  * アップデートごとにセマンティックバージョニングで更新する。
  */
-export const APP_VERSION = 'v0.1.0';
+export const APP_VERSION = 'v0.2.0';
 
 /**
  * アプリケーション表示名

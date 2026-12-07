@@ -6,8 +6,8 @@
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "background_color": "#050814",
-  "theme_color": "#070b1a",
+  "background_color": "#7ec8ff",
+  "theme_color": "#3ba8f5",
   "categories": ["games", "action", "racing"],
   "icons": [
     {

@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { PHYSICS_CONFIG } from '../config/physicsConfig';
 import { SeededPRNG } from '../core/PRNG';
+import { CITY_GROUND_Y, CityBuilder } from './CityBuilder';
+import { createBuildingFacadeTexture, createGrassTexture } from './CityTextures';
 import type { AnchorNode, BoostRingData, PlatformBox, WorldData } from './types';
 
 interface TowerSpec {
@@ -30,42 +32,56 @@ interface RingVisual {
 }
 
 /**
- * プロシージャルジオメトリを用いて広大な3Dオープンワールドを構築・描画するビルダー
+ * プロシージャルジオメトリを用いて広大なローポリ都市オープンワールドを構築・描画するビルダー
  */
 export class WorldBuilder {
   public readonly rootGroup = new THREE.Group();
+  private readonly cityBuilder = new CityBuilder();
   private readonly ringVisuals: RingVisual[] = [];
   private readonly targetHighlight: THREE.Group;
   private readonly targetRingMesh: THREE.Mesh;
   private readonly attachedHighlight: THREE.Group;
+  private readonly anchorDummy = new THREE.Object3D();
 
+  private anchorCoreInst: THREE.InstancedMesh | null = null;
+  private anchorHaloInst: THREE.InstancedMesh | null = null;
   private worldData: WorldData | null = null;
 
   constructor(scene: THREE.Scene) {
     scene.add(this.rootGroup);
 
-    // ロックオン中のアンカーを3D空間上でもハイライトするマーカー
+    // ロックオン中のアンカーを明るい青空でもくっきりハイライトする二重リングマーカー
     this.targetHighlight = new THREE.Group();
-    const lockGeo = new THREE.RingGeometry(2.3, 2.9, 24);
-    const lockMat = new THREE.MeshBasicMaterial({
-      color: 0x22f3ff,
+    const lockOuterGeo = new THREE.RingGeometry(2.8, 3.55, 24);
+    const lockOuterMat = new THREE.MeshBasicMaterial({
+      color: 0xffffff,
       side: THREE.DoubleSide,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.95,
       depthTest: false,
     });
-    this.targetRingMesh = new THREE.Mesh(lockGeo, lockMat);
+    const lockInnerGeo = new THREE.RingGeometry(2.2, 2.78, 24);
+    const lockInnerMat = new THREE.MeshBasicMaterial({
+      color: 0x00d4ff,
+      side: THREE.DoubleSide,
+      transparent: true,
+      opacity: 0.98,
+      depthTest: false,
+    });
+    this.targetRingMesh = new THREE.Mesh(lockOuterGeo, lockOuterMat);
+    const lockInnerMesh = new THREE.Mesh(lockInnerGeo, lockInnerMat);
     this.targetHighlight.add(this.targetRingMesh);
+    this.targetHighlight.add(lockInnerMesh);
     this.targetHighlight.visible = false;
     scene.add(this.targetHighlight);
 
     // 現在ワイヤー接続中のアンカーマーカー
     this.attachedHighlight = new THREE.Group();
-    const attachGeo = new THREE.TorusGeometry(2.6, 0.22, 8, 24);
+    const attachGeo = new THREE.TorusGeometry(2.9, 0.28, 8, 24);
     const attachMat = new THREE.MeshBasicMaterial({
-      color: 0xffd15c,
+      color: 0xffc82c,
       transparent: true,
-      opacity: 0.95,
+      opacity: 0.96,
     });
     const attachMesh = new THREE.Mesh(attachGeo, attachMat);
     this.attachedHighlight.add(attachMesh);
@@ -79,6 +95,8 @@ export class WorldBuilder {
   public buildOpenWorld(seed: string = 'OPEN-CITY-01'): WorldData {
     this.clearRoot();
     this.ringVisuals.length = 0;
+    this.anchorCoreInst = null;
+    this.anchorHaloInst = null;
 
     const prng = new SeededPRNG(seed);
     const anchors: AnchorNode[] = [];
@@ -164,24 +182,26 @@ export class WorldBuilder {
       const t = (i / circuitCount) * Math.PI * 2;
       const cx = Math.sin(t) * circuitRadiusX;
       const cz = -240 + Math.cos(t) * circuitRadiusZ;
-      // スタート台付近の空間は空ける
       if (Math.hypot(cx, cz) < 95) continue;
 
       const alt = 75 + Math.sin(t * 3) * 28 + prng.range(-6, 10);
       addAnchor(cx, alt + 22, cz, 'floating');
 
-      // 外側と内側にサブアンカーを配置して進路変更しやすくする
       const radialX = Math.sin(t);
       const radialZ = Math.cos(t);
       addAnchor(cx + radialX * 36, alt + 16, cz + radialZ * 36, 'floating');
 
       if (i % 3 === 0) {
-        const tangent = new THREE.Vector3(Math.cos(t) * circuitRadiusX, 0.05, -Math.sin(t) * circuitRadiusZ).normalize();
+        const tangent = new THREE.Vector3(
+          Math.cos(t) * circuitRadiusX,
+          0.05,
+          -Math.sin(t) * circuitRadiusZ
+        ).normalize();
         addRing(cx, alt - 4, cz, tangent, 10);
       }
     }
 
-    // 4. 高層サイバータワー群（周囲のランドマーク＆側面・頂上アンカー）
+    // 4. 高層ランドマークタワー群（側面・頂上アンカー用、元のPRNG消費順を維持）
     const towerCount = 84;
     for (let i = 0; i < towerCount; i += 1) {
       const angle = prng.range(0, Math.PI * 2);
@@ -189,7 +209,6 @@ export class WorldBuilder {
       const tx = Math.cos(angle) * radius;
       const tz = -140 + Math.sin(angle) * radius;
 
-      // スタート滑走路直前(x付近かつzが0〜-110)は回避
       if (Math.abs(tx) < 42 && tz > -130 && tz < 65) continue;
 
       const w = prng.range(18, 38);
@@ -205,14 +224,12 @@ export class WorldBuilder {
         d,
         baseY,
         h,
-        colorIndex: i % 3,
+        colorIndex: i % 4,
       });
 
-      // タワー上空アンカー
       if (i % 2 === 0 || radius < 420) {
         addAnchor(tx, topY + 24, tz, 'tower');
       }
-      // タワー中腹の側面アンカー（高層ビル街のスイング用）
       if (topY > 95 && i % 3 === 0) {
         const sideAngle = prng.range(0, Math.PI * 2);
         addAnchor(
@@ -246,6 +263,9 @@ export class WorldBuilder {
     this.buildAnchorsInstanced(anchors);
     this.buildBoostRingsVisual(boostRings);
 
+    // 7. 地上ローポリ街並み（道路・横断歩道・歩道・建物・公園・車・NPC）を構築
+    this.cityBuilder.build(this.rootGroup, seed, towers, arches);
+
     const spawnPosition = new THREE.Vector3(...PHYSICS_CONFIG.SPAWN_POSITION);
     this.worldData = {
       seed,
@@ -259,7 +279,7 @@ export class WorldBuilder {
   }
 
   /**
-   * 毎フレームの演出更新（リング回転・通過フラッシュ・ロックオンハイライト）
+   * 毎フレームの演出更新（リング回転・通過フラッシュ・アンカー浮遊回転・街の車＆NPC・ロックオンハイライト）
    */
   public updateVisuals(
     dt: number,
@@ -268,6 +288,36 @@ export class WorldBuilder {
     lockedAnchor: AnchorNode | null,
     attachedAnchorPos: THREE.Vector3 | null
   ): void {
+    // 街の車・NPC更新
+    this.cityBuilder.update(dt, elapsedTime);
+
+    // アンカーのゆっくりした回転・上下浮遊アニメーション
+    if (this.worldData && this.anchorCoreInst && this.anchorHaloInst) {
+      const anchors = this.worldData.anchors;
+      for (let i = 0; i < anchors.length; i += 1) {
+        const basePos = anchors[i].position;
+        const bobY = Math.sin(elapsedTime * 2.1 + i * 0.7) * 0.45;
+        const rotY = elapsedTime * 1.15 + i * 0.4;
+
+        this.anchorDummy.position.set(basePos.x, basePos.y + bobY, basePos.z);
+        this.anchorDummy.rotation.set(0, rotY, 0);
+        this.anchorDummy.scale.setScalar(1);
+        this.anchorDummy.updateMatrix();
+        this.anchorCoreInst.setMatrixAt(i, this.anchorDummy.matrix);
+
+        this.anchorDummy.rotation.set(
+          Math.PI * 0.35 + Math.sin(elapsedTime * 1.4 + i) * 0.18,
+          -rotY * 0.85,
+          0
+        );
+        this.anchorDummy.updateMatrix();
+        this.anchorHaloInst.setMatrixAt(i, this.anchorDummy.matrix);
+      }
+      this.anchorCoreInst.instanceMatrix.needsUpdate = true;
+      this.anchorHaloInst.instanceMatrix.needsUpdate = true;
+    }
+
+    // 加速リングの回転＆フラッシュ
     if (this.worldData) {
       const rings = this.worldData.boostRings;
       for (let i = 0; i < rings.length && i < this.ringVisuals.length; i += 1) {
@@ -279,8 +329,8 @@ export class WorldBuilder {
         }
         const scale = 1 + data.flashIntensity * 0.24;
         vis.group.scale.setScalar(scale);
-        vis.outerMat.emissiveIntensity = 1.2 + data.flashIntensity * 3.0;
-        vis.innerMat.opacity = 0.72 + data.flashIntensity * 0.28;
+        vis.outerMat.emissiveIntensity = 0.75 + data.flashIntensity * 2.2;
+        vis.innerMat.opacity = 0.82 + data.flashIntensity * 0.18;
       }
     }
 
@@ -289,7 +339,7 @@ export class WorldBuilder {
       this.targetHighlight.position.copy(lockedAnchor.position);
       this.targetHighlight.quaternion.copy(camera.quaternion);
       this.targetRingMesh.rotation.z = elapsedTime * 3.2;
-      const pulse = 1 + Math.sin(elapsedTime * 8) * 0.1;
+      const pulse = 1 + Math.sin(elapsedTime * 8) * 0.12;
       this.targetHighlight.scale.setScalar(pulse);
     } else {
       this.targetHighlight.visible = false;
@@ -306,106 +356,241 @@ export class WorldBuilder {
   }
 
   private buildStartDeckVisual(center: THREE.Vector3, half: THREE.Vector3): void {
+    // 明るいコンクリート製スカイデッキ本体
     const deckGeo = new THREE.BoxGeometry(half.x * 2, half.y * 2, half.z * 2);
     const deckMat = new THREE.MeshStandardMaterial({
-      color: 0x101c38,
-      metalness: 0.65,
-      roughness: 0.35,
+      color: 0xe6ebf2,
+      roughness: 0.82,
+      metalness: 0.08,
     });
     const deckMesh = new THREE.Mesh(deckGeo, deckMat);
     deckMesh.position.copy(center);
+    deckMesh.castShadow = true;
+    deckMesh.receiveShadow = true;
     this.rootGroup.add(deckMesh);
 
-    // 滑走路の中央ネオンガイド＆エッジライト
-    const stripeGeo = new THREE.BoxGeometry(1.4, 0.12, half.z * 1.9);
-    const stripeMat = new THREE.MeshBasicMaterial({ color: 0x22f3ff });
+    // 滑走路面（明るいアスファルト＋白線ガイド）
+    const runwayGeo = new THREE.BoxGeometry(half.x * 1.72, 0.14, half.z * 1.94);
+    const runwayMat = new THREE.MeshStandardMaterial({
+      color: 0x4b5563,
+      roughness: 0.88,
+    });
+    const runway = new THREE.Mesh(runwayGeo, runwayMat);
+    runway.position.set(center.x, center.y + half.y + 0.05, center.z);
+    runway.receiveShadow = true;
+    this.rootGroup.add(runway);
+
+    // 中央の爽やかな白＆シアンライン
+    const stripeGeo = new THREE.BoxGeometry(1.1, 0.18, half.z * 1.85);
+    const stripeMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
     const stripe = new THREE.Mesh(stripeGeo, stripeMat);
-    stripe.position.set(center.x, center.y + half.y + 0.06, center.z);
+    stripe.position.set(center.x, center.y + half.y + 0.08, center.z);
     this.rootGroup.add(stripe);
 
-    const railGeo = new THREE.BoxGeometry(0.45, 0.35, half.z * 2);
-    const railMat = new THREE.MeshBasicMaterial({ color: 0xff42b8 });
+    // サイドガードレール（鮮やかなオレンジ＋白）
+    const railGeo = new THREE.BoxGeometry(0.5, 0.55, half.z * 2);
+    const railMat = new THREE.MeshStandardMaterial({
+      color: 0xff7b29,
+      roughness: 0.72,
+    });
     for (const side of [-1, 1]) {
       const rail = new THREE.Mesh(railGeo, railMat);
-      rail.position.set(center.x + side * (half.x - 0.5), center.y + half.y + 0.15, center.z);
+      rail.position.set(center.x + side * (half.x - 0.55), center.y + half.y + 0.25, center.z);
+      rail.castShadow = true;
       this.rootGroup.add(rail);
     }
 
-    // 発射ゲートアーチ
-    const gateMat = new THREE.MeshBasicMaterial({ color: 0x22f3ff });
-    const pillarGeo = new THREE.BoxGeometry(0.8, 12, 0.8);
+    // 発射ゲートアーチ（白柱＋オレンジ上部バー）
+    const gatePillarMat = new THREE.MeshStandardMaterial({
+      color: 0xf8fafc,
+      roughness: 0.75,
+    });
+    const gateBarMat = new THREE.MeshStandardMaterial({
+      color: 0xff7b29,
+      emissive: 0xff5a00,
+      emissiveIntensity: 0.35,
+      roughness: 0.65,
+    });
+    const pillarGeo = new THREE.BoxGeometry(1.0, 12, 1.0);
     for (const side of [-1, 1]) {
-      const p = new THREE.Mesh(pillarGeo, gateMat);
-      p.position.set(center.x + side * (half.x - 1), center.y + half.y + 6, center.z - half.z + 2);
+      const p = new THREE.Mesh(pillarGeo, gatePillarMat);
+      p.position.set(
+        center.x + side * (half.x - 1),
+        center.y + half.y + 6,
+        center.z - half.z + 2
+      );
+      p.castShadow = true;
       this.rootGroup.add(p);
     }
-    const barGeo = new THREE.BoxGeometry(half.x * 2 - 1.2, 0.8, 0.8);
-    const bar = new THREE.Mesh(barGeo, gateMat);
+    const barGeo = new THREE.BoxGeometry(half.x * 2 - 1.2, 1.0, 1.0);
+    const bar = new THREE.Mesh(barGeo, gateBarMat);
     bar.position.set(center.x, center.y + half.y + 12, center.z - half.z + 2);
+    bar.castShadow = true;
     this.rootGroup.add(bar);
+
+    // 街の地上まで降りる高架橋脚（4本）
+    const legHeight = center.y - half.y - CITY_GROUND_Y;
+    const legGeo = new THREE.BoxGeometry(2.6, legHeight, 2.6);
+    const legMat = new THREE.MeshStandardMaterial({
+      color: 0xd1d9e4,
+      roughness: 0.85,
+    });
+    for (const sx of [-1, 1]) {
+      for (const sz of [-1, 1]) {
+        const leg = new THREE.Mesh(legGeo, legMat);
+        leg.position.set(
+          center.x + sx * (half.x - 2.2),
+          CITY_GROUND_Y + legHeight * 0.5,
+          center.z + sz * (half.z - 5)
+        );
+        leg.castShadow = true;
+        leg.receiveShadow = true;
+        this.rootGroup.add(leg);
+      }
+    }
   }
 
   private buildFloatingIslandVisual(center: THREE.Vector3, half: THREE.Vector3): void {
+    // 下部の明るい石材ベース
     const geo = new THREE.BoxGeometry(half.x * 2, half.y * 2, half.z * 2);
     const mat = new THREE.MeshStandardMaterial({
-      color: 0x122246,
-      metalness: 0.55,
-      roughness: 0.4,
+      color: 0xdbe3ec,
+      roughness: 0.86,
+      metalness: 0.05,
     });
     const mesh = new THREE.Mesh(geo, mat);
     mesh.position.copy(center);
+    mesh.castShadow = true;
+    mesh.receiveShadow = true;
     this.rootGroup.add(mesh);
 
-    const trimGeo = new THREE.BoxGeometry(half.x * 2 + 0.4, 0.4, half.z * 2 + 0.4);
-    const trimMat = new THREE.MeshBasicMaterial({ color: 0x35e8ff });
+    // 上面の鮮やかな芝生テラス
+    const lawnGeo = new THREE.BoxGeometry(half.x * 1.92, 0.36, half.z * 1.92);
+    const lawnMat = new THREE.MeshStandardMaterial({
+      map: createGrassTexture(4),
+      roughness: 0.9,
+    });
+    const lawn = new THREE.Mesh(lawnGeo, lawnMat);
+    lawn.position.set(center.x, center.y + half.y + 0.12, center.z);
+    lawn.receiveShadow = true;
+    this.rootGroup.add(lawn);
+
+    // 外周の白い安全縁取り
+    const trimGeo = new THREE.BoxGeometry(half.x * 2 + 0.6, 0.5, half.z * 2 + 0.6);
+    const trimMat = new THREE.MeshStandardMaterial({
+      color: 0x38bdf8,
+      roughness: 0.7,
+    });
     const trim = new THREE.Mesh(trimGeo, trimMat);
-    trim.position.set(center.x, center.y + half.y - 0.1, center.z);
+    trim.position.set(center.x, center.y + half.y - 0.15, center.z);
     this.rootGroup.add(trim);
+
+    // テラス隅のアクセント木（当たり判定外周端に配置）
+    const trunkMat = new THREE.MeshStandardMaterial({ color: 0x8c5e3c, roughness: 0.9, flatShading: true });
+    const leafMat = new THREE.MeshStandardMaterial({ color: 0x67cb4e, roughness: 0.88, flatShading: true });
+    const trunkGeo = new THREE.CylinderGeometry(0.32, 0.45, 2.6, 6);
+    const crownGeo = new THREE.IcosahedronGeometry(1.9, 1);
+
+    for (const [ox, oz] of [
+      [-half.x + 3.2, -half.z + 3.2],
+      [half.x - 3.2, half.z - 3.2],
+    ]) {
+      const trunk = new THREE.Mesh(trunkGeo, trunkMat);
+      trunk.position.set(center.x + ox, center.y + half.y + 1.5, center.z + oz);
+      trunk.castShadow = true;
+      this.rootGroup.add(trunk);
+
+      const crown = new THREE.Mesh(crownGeo, leafMat);
+      crown.position.set(center.x + ox, center.y + half.y + 3.8, center.z + oz);
+      crown.castShadow = true;
+      this.rootGroup.add(crown);
+    }
   }
 
   private buildTowersInstanced(towers: readonly TowerSpec[]): void {
     if (towers.length === 0) return;
 
-    const bodyGeo = new THREE.BoxGeometry(1, 1, 1);
-    const bodyMat = new THREE.MeshStandardMaterial({
-      color: 0x0b1630,
-      metalness: 0.7,
-      roughness: 0.32,
-    });
-    const bodyInst = new THREE.InstancedMesh(bodyGeo, bodyMat, towers.length);
-
-    const capGeo = new THREE.BoxGeometry(1.03, 1.4, 1.03);
-    const capMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
-    const capInst = new THREE.InstancedMesh(capGeo, capMat, towers.length);
-
-    const dummy = new THREE.Object3D();
-    const palette = [
-      new THREE.Color(0x1cf2ff),
-      new THREE.Color(0xff42b8),
-      new THREE.Color(0x6d7cff),
+    const palettes: { wall: string; trim: string; shop: string }[] = [
+      { wall: '#f6ead7', trim: '#dfd0b8', shop: '#3b82f6' }, // クリームベージュ
+      { wall: '#c9e8f9', trim: '#9ccbe6', shop: '#0ea5e9' }, // スカイブルー
+      { wall: '#d6eedc', trim: '#add4b8', shop: '#10b981' }, // パステルミント
+      { wall: '#f3d2c7', trim: '#dbb0a2', shop: '#f97316' }, // テラコッタパステル
     ];
+
+    const groups: TowerSpec[][] = palettes.map(() => []);
+    for (const t of towers) {
+      groups[t.colorIndex % palettes.length].push(t);
+    }
+
+    const bodyGeo = new THREE.BoxGeometry(1, 1, 1);
+    const dummy = new THREE.Object3D();
+
+    for (let p = 0; p < palettes.length; p += 1) {
+      const list = groups[p];
+      if (list.length === 0) continue;
+
+      const pal = palettes[p];
+      const tex = createBuildingFacadeTexture(pal.wall, pal.trim, pal.shop, 10, 5);
+      const bodyMat = new THREE.MeshStandardMaterial({
+        map: tex,
+        roughness: 0.85,
+        metalness: 0.05,
+      });
+      const bodyInst = new THREE.InstancedMesh(bodyGeo, bodyMat, list.length);
+      bodyInst.castShadow = true;
+      bodyInst.receiveShadow = true;
+
+      for (let i = 0; i < list.length; i += 1) {
+        const t = list[i];
+        const topY = t.baseY + t.h;
+        const drawH = topY - CITY_GROUND_Y;
+        dummy.position.set(t.x, CITY_GROUND_Y + drawH * 0.5, t.z);
+        dummy.scale.set(t.w, drawH, t.d);
+        dummy.rotation.set(0, 0, 0);
+        dummy.updateMatrix();
+        bodyInst.setMatrixAt(i, dummy.matrix);
+      }
+      bodyInst.instanceMatrix.needsUpdate = true;
+      this.rootGroup.add(bodyInst);
+    }
+
+    // 屋上パラペット＆ペントハウス設備
+    const capGeo = new THREE.BoxGeometry(1.03, 1.6, 1.03);
+    const capMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.82,
+    });
+    const capInst = new THREE.InstancedMesh(capGeo, capMat, towers.length);
+    capInst.castShadow = true;
+
+    const pentGeo = new THREE.BoxGeometry(0.42, 4.2, 0.42);
+    const pentMat = new THREE.MeshStandardMaterial({
+      color: 0xcbd5e1,
+      roughness: 0.8,
+      metalness: 0.12,
+    });
+    const pentInst = new THREE.InstancedMesh(pentGeo, pentMat, towers.length);
+    pentInst.castShadow = true;
 
     for (let i = 0; i < towers.length; i += 1) {
       const t = towers[i];
-      dummy.position.set(t.x, t.baseY + t.h * 0.5, t.z);
-      dummy.scale.set(t.w, t.h, t.d);
+      const topY = t.baseY + t.h;
+
+      dummy.position.set(t.x, topY - 0.6, t.z);
+      dummy.scale.set(t.w, 1, t.d);
       dummy.rotation.set(0, 0, 0);
       dummy.updateMatrix();
-      bodyInst.setMatrixAt(i, dummy.matrix);
+      capInst.setMatrixAt(i, dummy.matrix);
 
-      dummy.position.set(t.x, t.baseY + t.h - 0.7, t.z);
+      dummy.position.set(t.x, topY + 2.1, t.z);
       dummy.scale.set(t.w, 1, t.d);
       dummy.updateMatrix();
-      capInst.setMatrixAt(i, dummy.matrix);
-      capInst.setColorAt(i, palette[t.colorIndex]);
+      pentInst.setMatrixAt(i, dummy.matrix);
     }
-
-    bodyInst.instanceMatrix.needsUpdate = true;
     capInst.instanceMatrix.needsUpdate = true;
-    if (capInst.instanceColor) capInst.instanceColor.needsUpdate = true;
-
-    this.rootGroup.add(bodyInst);
+    pentInst.instanceMatrix.needsUpdate = true;
     this.rootGroup.add(capInst);
+    this.rootGroup.add(pentInst);
   }
 
   private buildArchesInstanced(arches: readonly ArchSpec[]): void {
@@ -413,15 +598,23 @@ export class WorldBuilder {
 
     const colGeo = new THREE.BoxGeometry(2.6, 1, 2.6);
     const colMat = new THREE.MeshStandardMaterial({
-      color: 0x152752,
-      metalness: 0.65,
-      roughness: 0.3,
+      color: 0xf1f5f9,
+      roughness: 0.78,
+      metalness: 0.1,
     });
     const pillarInst = new THREE.InstancedMesh(colGeo, colMat, arches.length * 2);
+    pillarInst.castShadow = true;
+    pillarInst.receiveShadow = true;
 
-    const beamGeo = new THREE.BoxGeometry(1, 2.4, 3.2);
-    const beamMat = new THREE.MeshBasicMaterial({ color: 0x2de2ff });
+    const beamGeo = new THREE.BoxGeometry(1, 2.6, 3.4);
+    const beamMat = new THREE.MeshStandardMaterial({
+      color: 0xff7b29,
+      emissive: 0xff6200,
+      emissiveIntensity: 0.25,
+      roughness: 0.65,
+    });
     const beamInst = new THREE.InstancedMesh(beamGeo, beamMat, arches.length);
+    beamInst.castShadow = true;
 
     const dummy = new THREE.Object3D();
     for (let i = 0; i < arches.length; i += 1) {
@@ -429,19 +622,23 @@ export class WorldBuilder {
       const cos = Math.cos(a.yaw);
       const sin = Math.sin(a.yaw);
       const halfSpan = a.span * 0.5;
+      const beamY = a.y + a.height;
+      const colHeight = beamY - CITY_GROUND_Y;
 
-      // 左右の柱
       for (let side = 0; side < 2; side += 1) {
         const s = side === 0 ? -1 : 1;
-        dummy.position.set(a.x + cos * halfSpan * s, a.y + a.height * 0.5, a.z - sin * halfSpan * s);
+        dummy.position.set(
+          a.x + cos * halfSpan * s,
+          CITY_GROUND_Y + colHeight * 0.5,
+          a.z - sin * halfSpan * s
+        );
         dummy.rotation.set(0, a.yaw, 0);
-        dummy.scale.set(1, a.height, 1);
+        dummy.scale.set(1, colHeight, 1);
         dummy.updateMatrix();
         pillarInst.setMatrixAt(i * 2 + side, dummy.matrix);
       }
 
-      // 上部ビーム
-      dummy.position.set(a.x, a.y + a.height, a.z);
+      dummy.position.set(a.x, beamY, a.z);
       dummy.rotation.set(0, a.yaw, 0);
       dummy.scale.set(a.span + 4, 1, 1);
       dummy.updateMatrix();
@@ -457,32 +654,38 @@ export class WorldBuilder {
   private buildAnchorsInstanced(anchors: readonly AnchorNode[]): void {
     if (anchors.length === 0) return;
 
-    const coreGeo = new THREE.OctahedronGeometry(1.35, 1);
-    const coreMat = new THREE.MeshBasicMaterial({ color: 0x4df6ff });
-    const coreInst = new THREE.InstancedMesh(coreGeo, coreMat, anchors.length);
+    // 明るい青空の中で瞬時に見つかる発光ゴールド／オレンジ系の立体アンカー
+    const coreGeo = new THREE.OctahedronGeometry(1.65, 0);
+    const coreMat = new THREE.MeshStandardMaterial({
+      color: 0xffc83d,
+      emissive: 0xff8c00,
+      emissiveIntensity: 1.15,
+      roughness: 0.3,
+      flatShading: true,
+    });
+    this.anchorCoreInst = new THREE.InstancedMesh(coreGeo, coreMat, anchors.length);
 
-    const haloGeo = new THREE.TorusGeometry(2.1, 0.16, 6, 18);
-    const haloMat = new THREE.MeshBasicMaterial({ color: 0xff52c8 });
-    const haloInst = new THREE.InstancedMesh(haloGeo, haloMat, anchors.length);
+    const haloGeo = new THREE.TorusGeometry(2.6, 0.26, 8, 20);
+    const haloMat = new THREE.MeshBasicMaterial({ color: 0xff9f1c });
+    this.anchorHaloInst = new THREE.InstancedMesh(haloGeo, haloMat, anchors.length);
 
-    const dummy = new THREE.Object3D();
     for (let i = 0; i < anchors.length; i += 1) {
       const pos = anchors[i].position;
-      dummy.position.copy(pos);
-      dummy.rotation.set(0, 0, 0);
-      dummy.scale.setScalar(1);
-      dummy.updateMatrix();
-      coreInst.setMatrixAt(i, dummy.matrix);
+      this.anchorDummy.position.copy(pos);
+      this.anchorDummy.rotation.set(0, 0, 0);
+      this.anchorDummy.scale.setScalar(1);
+      this.anchorDummy.updateMatrix();
+      this.anchorCoreInst.setMatrixAt(i, this.anchorDummy.matrix);
 
-      dummy.rotation.set(Math.PI * 0.35, i * 0.5, 0);
-      dummy.updateMatrix();
-      haloInst.setMatrixAt(i, dummy.matrix);
+      this.anchorDummy.rotation.set(Math.PI * 0.35, i * 0.5, 0);
+      this.anchorDummy.updateMatrix();
+      this.anchorHaloInst.setMatrixAt(i, this.anchorDummy.matrix);
     }
 
-    coreInst.instanceMatrix.needsUpdate = true;
-    haloInst.instanceMatrix.needsUpdate = true;
-    this.rootGroup.add(coreInst);
-    this.rootGroup.add(haloInst);
+    this.anchorCoreInst.instanceMatrix.needsUpdate = true;
+    this.anchorHaloInst.instanceMatrix.needsUpdate = true;
+    this.rootGroup.add(this.anchorCoreInst);
+    this.rootGroup.add(this.anchorHaloInst);
   }
 
   private buildBoostRingsVisual(rings: readonly BoostRingData[]): void {
@@ -495,22 +698,23 @@ export class WorldBuilder {
       quat.setFromUnitVectors(zAxis, ring.normal);
       group.quaternion.copy(quat);
 
-      const outerGeo = new THREE.TorusGeometry(ring.radius, 0.52, 10, 32);
+      const outerGeo = new THREE.TorusGeometry(ring.radius, 0.58, 10, 32);
       const outerMat = new THREE.MeshStandardMaterial({
-        color: 0x102848,
-        emissive: 0x00e5ff,
-        emissiveIntensity: 1.3,
-        metalness: 0.7,
-        roughness: 0.25,
+        color: 0xf8fafc,
+        emissive: 0x00b8ff,
+        emissiveIntensity: 0.75,
+        metalness: 0.35,
+        roughness: 0.32,
       });
       const outerMesh = new THREE.Mesh(outerGeo, outerMat);
+      outerMesh.castShadow = true;
       group.add(outerMesh);
 
-      const innerGeo = new THREE.TorusGeometry(ring.radius * 0.84, 0.22, 8, 6);
+      const innerGeo = new THREE.TorusGeometry(ring.radius * 0.84, 0.26, 8, 6);
       const innerMat = new THREE.MeshBasicMaterial({
-        color: 0xffd24c,
+        color: 0xffb703,
         transparent: true,
-        opacity: 0.8,
+        opacity: 0.88,
       });
       const innerMesh = new THREE.Mesh(innerGeo, innerMat);
       group.add(innerMesh);

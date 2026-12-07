@@ -1,5 +1,5 @@
 // Service Worker: バージョン連動キャッシュ & Network-First 更新戦略
-const CACHE_VERSION = 'v0.1.0';
+const CACHE_VERSION = 'v0.2.0';
 const CACHE_NAME = `wire-sprint-3d-${CACHE_VERSION}`;
 
 const SHELL_ASSETS = [

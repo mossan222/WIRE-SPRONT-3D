@@ -59,8 +59,11 @@ class WireSprintApp {
     });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.setSize(window.innerWidth, window.innerHeight);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.15;
+    this.renderer.toneMappingExposure = 1.06;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.domElement.className = 'webgl-canvas';
     this.container.appendChild(this.renderer.domElement);
 
@@ -304,7 +307,8 @@ class WireSprintApp {
       this.physics.velocity,
       this.chaseCamera.getForward(),
       this.physics.wire.sweetSpot,
-      this.physics.wire.active
+      this.physics.wire.active,
+      this.physics.lateralAccel
     );
 
     this.wireRenderer.update(

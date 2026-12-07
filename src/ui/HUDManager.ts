@@ -24,6 +24,7 @@ export class HUDManager {
   private readonly touchControlsEl: HTMLElement;
 
   private bannerTimer = 0;
+  private lastCombo = 0;
   private readonly projected = new THREE.Vector3();
 
   constructor(
@@ -55,6 +56,7 @@ export class HUDManager {
       <div class="hud-crosshair"></div>
 
       <div class="lockon-reticle hidden" id="lockon-reticle">
+        <div class="reticle-lock-label">LOCK ON!</div>
         <div class="reticle-ring"></div>
         <div class="reticle-corner tl"></div>
         <div class="reticle-corner tr"></div>
@@ -149,8 +151,10 @@ export class HUDManager {
    */
   public showBanner(text: string, variant: 'perfect' | 'good' | 'ring' | 'warn'): void {
     this.bannerEl.textContent = text;
+    this.bannerEl.className = 'hud-banner hidden';
+    void this.bannerEl.offsetWidth;
     this.bannerEl.className = `hud-banner banner-${variant}`;
-    this.bannerTimer = 1.15;
+    this.bannerTimer = 1.25;
   }
 
   /**
@@ -199,10 +203,17 @@ export class HUDManager {
     // コンボ＆ブーストゲージ
     if (combo > 0) {
       this.comboEl.classList.remove('hidden');
-      this.comboEl.textContent = `x${combo} COMBO`;
+      this.comboEl.textContent = `x${combo} COMBO!`;
+      if (combo !== this.lastCombo) {
+        this.comboEl.classList.remove('combo-pop');
+        void this.comboEl.offsetWidth;
+        this.comboEl.classList.add('combo-pop');
+      }
     } else {
       this.comboEl.classList.add('hidden');
+      this.comboEl.classList.remove('combo-pop');
     }
+    this.lastCombo = combo;
     this.boostFillEl.style.width = `${Math.round(THREE.MathUtils.clamp(boostGauge, 0, 1) * 100)}%`;
 
     // バナーフェード
